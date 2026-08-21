@@ -16,6 +16,11 @@ from datetime import timedelta
 
 from common import apply_ddl, connect, fmt_date, parse_date
 
+# 净买入门槛：席位当日买入额 - 卖出额需大于该值才计入统计（元）。
+# 买入榜/卖出榜报表的行都带双边金额，只上卖出榜的席位常附带零星买入额，
+# 以「净买入超 100 万」近似还原有分量的买入榜席位。
+NET_BUY_MIN = 1000000.0
+
 NAME_W = 42   # 席位名称列显示宽度（CJK 算 2）
 
 
@@ -187,7 +192,7 @@ def get_blocked(conn):
 def build_stats_multi(conn, cutoffs, end=None, r_map=None, blocked=None):
     """一次扫描同时计算多个下界窗口的按席位统计（daily.py 多窗口矩阵复用）。
 
-    只统计买入侧（buy_amt>0 的记录）。胜负与均值均基于跟风收益 r（get_returns）：
+    只统计买入侧（净买入 buy_amt-sell_amt > 100万 的记录）。胜负与均值均基于跟风收益 r（get_returns）：
     胜 = r>0；r 为 None（K线不足2根：停牌/新上市/价格未回填）计为 pending，
     不计入胜率；blocked（T+1 开盘≈涨停，一字买不到）单独计数、不进分母。
     cutoffs: 下界日期列表，元素为 'YYYY-MM-DD' 或 None（不限下界）。
@@ -200,7 +205,7 @@ def build_stats_multi(conn, cutoffs, end=None, r_map=None, blocked=None):
     if blocked is None:
         blocked = get_blocked(conn)
     cutoffs = list(cutoffs)
-    sql = ('SELECT trade_date, code, dept_code, dept_name, buy_amt FROM seats')
+    sql = ('SELECT trade_date, code, dept_code, dept_name, buy_amt, sell_amt FROM seats')
     conds, params = [], []
     # None 表示不限下界，此时 SQL 不能加下界（否则全历史窗口会被截断）
     lower = None if None in cutoffs else min(cutoffs)
@@ -223,7 +228,8 @@ def build_stats_multi(conn, cutoffs, end=None, r_map=None, blocked=None):
     blockeds = dict.fromkeys(cutoffs, 0)
     for row in conn.execute(sql, params):
         amt = row['buy_amt']
-        if not amt or amt <= 0:
+        # 只计净买入超门槛（见模块顶部 NET_BUY_MIN 注释）
+        if (amt or 0) - (row['sell_amt'] or 0) <= NET_BUY_MIN:
             continue
         r = r_map.get((row['trade_date'], row['code']))
         for c in cutoffs:
@@ -251,7 +257,7 @@ def build_stats(conn, cutoff=None, end=None):
     agg: dept_code -> {code, name, count, valid, wins, r_sum, amt}，胜负/均值
     基于跟风收益 r（T+1开盘买入、T+2收盘卖出；胜 = r>0）。
     blocked（一字）与 pending 均不进分母。cutoff/end 为
-    trade_date 下/上界（含端点），None 表示不限。只计 buy_amt>0 的记录。"""
+    trade_date 下/上界（含端点），None 表示不限。只计净买入（buy_amt-sell_amt > 100万）的记录。"""
     return build_stats_multi(conn, [cutoff], end)[cutoff]
 
 

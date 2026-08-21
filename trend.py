@@ -14,7 +14,8 @@ import sys
 from collections import deque
 
 from common import connect, parse_date
-from report import (_pad, _w, build_stats, fmt_amt, get_blocked,
+from report import (NET_BUY_MIN, _pad, _w, build_stats, fmt_amt,
+                     get_blocked,
                      get_returns, min_count_type, rank_rows)
 
 SEAT_WINDOW = 20   # 单席位模式滚动窗口（笔）
@@ -44,18 +45,19 @@ def find_seats(conn, keyword):
 
 
 def load_seat_records(conn, r_map, dept_codes, blocked=None):
-    """某席位（可多个 dept_code）在买入榜（buy_amt>0）上的记录，按 (日期, 代码) 升序。
+    """某席位（可多个 dept_code）在买入侧（净买入 buy_amt-sell_amt > 100万）的记录，按 (日期, 代码) 升序。
 
     blocked: 传入 get_blocked 结果，逐笔标记 blocked（一字，买不到，
     不进滚动/累计胜率）。"""
     if blocked is None:
         blocked = set()
-    q = ('SELECT trade_date, code, name, buy_amt FROM seats '
+    q = ('SELECT trade_date, code, name, buy_amt, sell_amt FROM seats '
          'WHERE dept_code IN (%s)' % ','.join('?' * len(dept_codes)))
     recs = []
     for row in conn.execute(q, list(dept_codes)):
         amt = row['buy_amt']
-        if not amt or amt <= 0:
+        # 净买入超门槛才计（口径同 report.build_stats_multi，NET_BUY_MIN）
+        if (amt or 0) - (row['sell_amt'] or 0) <= NET_BUY_MIN:
             continue
         recs.append({'date': row['trade_date'], 'code': row['code'],
                      'name': row['name'] or '', 'amt': amt,

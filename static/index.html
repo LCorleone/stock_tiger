@@ -56,6 +56,10 @@ tbody tr.rowlink:hover{background:#20262e}
 tbody tr:last-child td{border-bottom:0}
 .rate{font-weight:600}
 .sample{color:var(--muted);font-size:11px}
+.bArrow{color:var(--blue);font-size:11px;display:inline-block;width:14px}
+#boardTable tr.bDetail>td{padding:0;background:var(--panel2)}
+#boardTable table.inner{width:100%}
+#boardTable table.inner thead th{position:static}
 .foot{color:var(--muted);font-size:12px;margin-top:10px;line-height:1.7}
 button.ghost{background:transparent;border:1px solid var(--border);border-radius:6px;
   color:var(--muted);padding:6px 14px;cursor:pointer;font-size:13px;margin:16px 0 10px}
@@ -63,6 +67,7 @@ button.ghost:hover{color:var(--text);border-color:var(--muted)}
 h2{font-size:16px;margin:6px 0 12px;font-weight:600}
 .badge{display:inline-block;font-size:11px;color:var(--muted);border:1px solid var(--border);
   border-radius:4px;padding:1px 8px;margin-left:10px;vertical-align:2px}
+.badge.risk{color:var(--red);border-color:var(--red);cursor:help;white-space:nowrap}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;
   padding:14px 16px;margin:16px 0}
 .panelHead{display:flex;justify-content:space-between;align-items:baseline;
@@ -88,6 +93,9 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
   </div>
   <nav>
     <a href="#/matrix" id="tabMatrix" class="tab">胜率矩阵</a>
+    <a href="#/board" id="tabBoard" class="tab">最新榜单</a>
+    <a href="#/signals" id="tabSignals" class="tab">次日信号</a>
+    <a href="#/pairs" id="tabPairs" class="tab">联动席位</a>
     <a href="#/seat" id="tabSeat" class="tab">席位详情</a>
   </nav>
 </header>
@@ -128,6 +136,33 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
     </div>
     <div id="seatFoot" class="foot"></div>
   </section>
+
+  <section id="viewBoard" hidden>
+    <h2>最新龙虎榜</h2>
+    <div id="boardMeta" class="muted" style="font-size:12px;margin:0 0 10px"></div>
+    <div class="tableWrap">
+      <table id="boardTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="boardFoot" class="foot"></div>
+  </section>
+
+  <section id="viewSignals" hidden>
+    <h2>次日信号</h2>
+    <div id="signalsMeta" class="muted" style="font-size:12px;margin:0 0 10px"></div>
+    <div class="tableWrap">
+      <table id="signalsTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="signalsFoot" class="foot"></div>
+  </section>
+
+  <section id="viewPairs" hidden>
+    <h2>联动席位</h2>
+    <div id="pairsMeta" class="muted" style="font-size:12px;margin:0 0 10px"></div>
+    <div class="tableWrap">
+      <table id="pairsTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="pairsFoot" class="foot"></div>
+  </section>
 </main>
 <div id="toast"></div>
 
@@ -139,7 +174,9 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
                   ['w365','近1年'],['all','累计']];
   var MIN_CELL = 3;   // 样本<3 显示 ·，同 daily.py MIN_CELL
   var state = {minCount:20, search:'', sortKey:null, sortDir:-1,
-               matrix:null, seat:null, lastSeat:null, overview:null};
+               matrix:null, seat:null, lastSeat:null, overview:null, board:null,
+               pairs:null, pairsSortKey:'lift', pairsSortDir:-1,
+               signals:null, signalsAnchor:null};
 
   // ---------- 基础工具 ----------
   function toast(msg){
@@ -450,9 +487,279 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
     $('#tradesTable').querySelector('tbody').innerHTML = out.join('');
   }
 
+  // ---------- 最新榜单页 ----------
+  function loadBoard(){
+    $('#boardMeta').textContent = '加载中…';
+    fetchJSON('/api/board').then(function(d){
+      state.board = d;
+      renderBoard();
+    }).catch(function(e){
+      state.board = null;
+      $('#boardMeta').textContent = '';
+      $('#boardTable').innerHTML = '';
+      toast('榜单加载失败：' + e.message);
+    });
+  }
+  function boardSeatRows(st){
+    if(!st.seats.length){
+      return '<tr><td colspan="9" class="empty">无净买入 &gt; 100万的席位</td></tr>';
+    }
+    return st.seats.map(function(s){
+      return '<tr><td class="l"><a href="#/seat/' +
+        encodeURIComponent(s.dept_code) + '">' + esc(s.dept_name) + '</a></td>' +
+        '<td>' + fmtAmt(s.buy_amt) + '</td><td>' + fmtAmt(s.sell_amt) + '</td>' +
+        '<td>' + fmtAmt(s.net) + '</td>' +
+        '<td><span class="rate ' + rateCls(s.win_rate) + '">' +
+        fmtPct(s.win_rate) + '</span> <span class="sample">(' + s.valid +
+        ')</span></td>' +
+        '<td>' + s.valid + '</td><td>' + s.wins + '</td>' +
+        '<td>' + fmtR(s.avg_r) + '</td><td class="muted">' + s.count + '</td></tr>';
+    }).join('');
+  }
+  function renderBoard(){
+    var d = state.board;
+    if(!d) return;
+    var thead = '<thead><tr><th class="l">#</th><th class="l">股票</th>' +
+      '<th>涨跌幅</th><th class="l">上榜原因</th><th>收盘价</th>' +
+      '<th>全榜买入</th><th>全榜净买入</th><th>净买入席位</th>' +
+      '<th>席位胜率</th><th>席位期望跟风</th></tr></thead>';
+    var groups = d.stocks.map(function(st, i){
+      var chg = st.change_rate;
+      var chgTxt = chg == null ? '—' : (chg > 0 ? '+' : '') + chg.toFixed(2) + '%';
+      // 涨跌幅用 A股习惯：涨红跌绿（复用现有 .bad 红 / .good 绿）
+      var chgCls = chg == null ? '' : (chg > 0 ? 'bad' : (chg < 0 ? 'good' : ''));
+      var netCls = st.net_buy_total > 0 ? 'good' :
+                   (st.net_buy_total < 0 ? 'bad' : '');
+      var head = '<tr class="rowlink bHead"><td class="muted">' + (i+1) +
+        '</td><td class="l"><span class="bArrow">▸</span><b>' + esc(st.name) +
+        '</b> <span class="sample">' + esc(st.code) + '</span></td>' +
+        '<td class="' + chgCls + '">' + chgTxt + '</td>' +
+        '<td class="l">' + esc(st.explanation) + '</td>' +
+        '<td>' + (st.close == null ? '—' : st.close.toFixed(2)) + '</td>' +
+        '<td>' + fmtAmt(st.buy_total) + '</td>' +
+        '<td class="' + netCls + '">' + fmtAmt(st.net_buy_total) + '</td>' +
+        '<td class="muted">' + st.seats.length + '</td>' +
+        '<td class="' + rateCls(st.seat_wr) + '">' +
+        (st.seat_wr == null ? '—' : st.seat_wr.toFixed(1) + '%' +
+          (st.seat_wr_n ? ' <span class="sample">' + st.seat_wr_n + '席</span>' : '')) +
+        '</td>' +
+        '<td class="' + (st.seat_exp_r > 0 ? 'good' : (st.seat_exp_r < 0 ? 'bad' : '')) + '">' +
+        (st.seat_exp_r == null ? '—' : (st.seat_exp_r > 0 ? '+' : '') + st.seat_exp_r.toFixed(2) + '%') +
+        '</td></tr>';
+      var inner = '<table class="inner"><thead><tr>' +
+        '<th class="l">营业部/席位</th><th>买入额</th><th>卖出额</th><th>净买入</th>' +
+        '<th>胜率</th><th>有效</th><th>胜场</th><th>平均跟风%</th><th>笔数</th>' +
+        '</tr></thead><tbody>' + boardSeatRows(st) + '</tbody></table>';
+      return '<tbody>' + head +
+        '<tr class="bDetail" hidden><td colspan="10">' + inner +
+        '</td></tr></tbody>';
+    }).join('');
+    if(!d.stocks.length){
+      groups = '<tbody><tr><td colspan="10" class="empty">该日无上榜股票</td></tr></tbody>';
+    }
+    $('#boardTable').innerHTML = thead + groups;
+    $('#boardTable').querySelectorAll('tr.bHead').forEach(function(tr){
+      tr.addEventListener('click', function(){
+        var det = tr.nextElementSibling;
+        det.hidden = !det.hidden;
+        tr.querySelector('.bArrow').textContent = det.hidden ? '▸' : '▾';
+      });
+    });
+    var seatN = d.stocks.reduce(function(n, st){ return n + st.seats.length; }, 0);
+    $('#boardMeta').textContent = '榜单日期 ' + d.anchor + ' ｜ 上榜股票 ' +
+      d.stocks.length + ' 只 ｜ 净买入席位 ' + seatN +
+      ' 个 ｜ 点击股票行展开 / 收起席位明细';
+    $('#boardFoot').innerHTML =
+      '买入席位 = 当日净买入（买入额 − 卖出额）&gt; 100万 的席位，按买入额降序；' +
+      '点击席位名可进入席位详情页<br>' +
+      '胜率 / 有效 / 胜场 / 平均跟风% 为该席位全历史战绩（截至 ' + d.anchor +
+      '，胜 = 跟风收益 &gt; 0：T+1开盘买入、T+2收盘卖出，一字与 pending 不计，' +
+      '口径同胜率矩阵）<br>' +
+      '全榜买入 / 全榜净买入 = 该股当日全部上榜席位合计（不筛门槛）<br>' +
+      '股票按「席位期望跟风」降序：买入席位（有效样本≥20）平均跟风收益按当日买入额加权的期望值，即跟着这批资金买的期望收益率<br>' +
+      '「席位胜率」＝买入席位中全历史胜率最高者（括号内为参与席位数）；' +
+      '无战绩的股票排在后面';
+  }
+
+  // ---------- 联动席位页 ----------
+  function loadPairs(){
+    $('#pairsMeta').textContent = '加载中…';
+    fetchJSON('/api/pairs').then(function(d){
+      state.pairs = d;
+      renderPairs();
+    }).catch(function(e){
+      state.pairs = null;
+      $('#pairsMeta').textContent = '';
+      $('#pairsTable').querySelector('tbody').innerHTML = '';
+      toast('联动席位加载失败：' + e.message);
+    });
+  }
+  function pairsSorted(){
+    var rows = (state.pairs && state.pairs.pairs) || [];
+    rows = rows.slice();
+    var key = state.pairsSortKey, dir = state.pairsSortDir;
+    rows.sort(function(a, b){
+      var va = a[key], vb = b[key];
+      if(va == null && vb == null) return 0;
+      if(va == null) return 1;   // 无胜率的对（有效样本不足）恒排最后
+      if(vb == null) return -1;
+      return (va - vb) * dir;
+    });
+    return rows;
+  }
+  function renderPairs(){
+    var d = state.pairs;
+    if(!d) return;
+    var cols = [
+      ['', '#', 'l', false],
+      ['', '席位A', 'l', false],
+      ['', '席位B', 'l', false],
+      ['n', '共同次数', '', true],
+      ['lift', 'lift', '', true],
+      ['win_rate', '联手胜率', '', true],
+      ['', '有效样本', '', false],
+      ['avg_r', '平均跟风%', '', true],
+      ['', '最近联动', '', false]
+    ];
+    var thead = '<tr>' + cols.map(function(c){
+      var on = (state.pairsSortKey === c[0]);
+      var arrow = (c[3] && on) ?
+        ' <span class="arrow">' + (state.pairsSortDir === 1 ? '↑' : '↓') + '</span>' : '';
+      var cls = c[3] ? 'sortable ' + c[2] : c[2];
+      var attr = c[3] ? ' data-key="' + c[0] + '"' : '';
+      return '<th class="' + cls + '"' + attr +
+        ' style="text-align:' + (c[2] === 'l' ? 'left' : 'right') + '">' +
+        c[1] + arrow + '</th>';
+    }).join('') + '</tr>';
+    $('#pairsTable').querySelector('thead').innerHTML = thead;
+    $('#pairsTable').querySelectorAll('th.sortable').forEach(function(el){
+      el.addEventListener('click', function(){
+        var key = el.getAttribute('data-key');
+        if(state.pairsSortKey === key){
+          state.pairsSortDir = -state.pairsSortDir;
+        }else{
+          state.pairsSortKey = key;
+          state.pairsSortDir = -1;   // 点击新列默认降序（次数/胜率/跟风大者优先）
+        }
+        renderPairs();
+      });
+    });
+    var out = [];
+    pairsSorted().forEach(function(p, i){
+      var rCls = p.avg_r > 0 ? 'good' : (p.avg_r < 0 ? 'bad' : '');
+      out.push('<tr><td class="muted">' + esc(i+1) + '</td>' +
+        '<td class="l"><a href="#/seat/' + encodeURIComponent(p.a_code) + '">' +
+        esc(p.a_name) + '</a></td>' +
+        '<td class="l"><a href="#/seat/' + encodeURIComponent(p.b_code) + '">' +
+        esc(p.b_name) + '</a></td>' +
+        '<td>' + esc(p.n) + '</td>' +
+        '<td><b>' + esc(p.lift.toFixed(1)) + 'x</b></td>' +
+        '<td><span class="rate ' + rateCls(p.win_rate) + '">' +
+        fmtPct(p.win_rate) + '</span></td>' +
+        '<td class="muted">' + esc(p.valid) + '</td>' +
+        '<td class="' + rCls + '">' + fmtR(p.avg_r) + '</td>' +
+        '<td class="muted">' + esc(p.last_date) + '</td></tr>');
+    });
+    if(!out.length) out.push('<tr><td colspan="9" class="empty">无满足条件的席位对</td></tr>');
+    $('#pairsTable').querySelector('tbody').innerHTML = out.join('');
+    $('#pairsMeta').textContent = '口径：净买入（买入额−卖出额）> 100万 且同股同日共同出手；' +
+      '排除机构专用/沪股通/深股通；lift = 共同次数 / 随机期望。' +
+      '共 ' + d.pairs.length + ' 对（共同次数 ≥ ' + d.min_n +
+      '）｜净买入行 N = ' + d.n_total;
+    $('#pairsFoot').innerHTML =
+      'lift = n / (freqA × freqB / N)：freq = 席位净买入上榜（日期,股）总数，N = 全部净买入行数' +
+      '（被排除席位的行也计入基线，保持随机基线一致）；lift &gt; 1 表示共同出手频率超过独立随机水平<br>' +
+      '联手胜率 / 平均跟风% = 共同出手的 (日期,股) 中剔一字（T+1开盘≈涨停买不到）与 pending 后，' +
+      '跟风收益 r&gt;0 占比与 r 均值（T+1开盘买入、T+2收盘卖出）；「—」表示有效样本不足<br>' +
+      '点击表头可按 共同次数 / lift / 联手胜率 / 平均跟风 切换排序（默认 lift 降序）；' +
+      '点击席位名进入席位详情页';
+  }
+
+  // ---------- 次日信号页 ----------
+  function loadSignals(anchor){
+    $('#signalsMeta').textContent = '加载中…';
+    var url = '/api/signals' +
+      (anchor ? '?anchor=' + encodeURIComponent(anchor) : '');
+    fetchJSON(url).then(function(d){
+      state.signals = d;
+      renderSignals();
+    }).catch(function(e){
+      state.signals = null;
+      $('#signalsMeta').textContent = '';
+      $('#signalsTable').querySelector('tbody').innerHTML = '';
+      toast('信号加载失败：' + e.message);
+    });
+  }
+  function renderSignals(){
+    var d = state.signals;
+    if(!d) return;
+    var thead = '<thead><tr><th class="l">#</th><th class="l">股票</th>' +
+      '<th>综合分</th><th>席位胜率</th><th>席位状态</th><th>期望跟风</th>' +
+      '<th>联动对</th><th>净买入席位</th><th>净买入</th><th>T日涨幅</th>' +
+      '<th class="l">提示</th></tr></thead>';
+    var out = [];
+    d.stocks.forEach(function(st, i){
+      var chg = st.change_rate;
+      var chgTxt = chg == null ? '—' : (chg > 0 ? '+' : '') + chg.toFixed(2) + '%';
+      // 涨跌幅 A股习惯：涨红跌绿；期望跟风同理（正=看涨红，负=看跌绿）
+      var chgCls = chg == null ? '' : (chg > 0 ? 'bad' : (chg < 0 ? 'good' : ''));
+      var erCls = st.er == null ? '' : (st.er > 0 ? 'bad' : (st.er < 0 ? 'good' : ''));
+      var hint = '';
+      if(st.limit_up){
+        hint += '<span class="badge risk" title="T 日已涨停，T+1 大概率一字开盘买不到">⚠ 一字风险</span>';
+      }
+      if(st.realized_r != null){
+        var rrCls = st.realized_r > 0 ? 'bad' : (st.realized_r < 0 ? 'good' : '');
+        hint += ' <span class="sample ' + rrCls + '"' +
+          ' title="该信号日跟风已实现收益（T+1开盘买入、T+2收盘卖出）">已实现 ' +
+          fmtR(st.realized_r) + '</span>';
+      }
+      out.push('<tr><td class="muted">' + esc(i+1) + '</td>' +
+        '<td class="l"><a href="#/board">' + esc(st.name) + '</a>' +
+        ' <span class="sample">' + esc(st.code) + '</span></td>' +
+        '<td><span class="rate ' + rateCls(st.score) + '">' +
+        (st.score == null ? '—' : st.score.toFixed(1)) + '</span></td>' +
+        '<td><span class="rate ' + rateCls(st.wr) + '">' + fmtPct(st.wr) + '</span></td>' +
+        '<td><span class="rate ' + rateCls(st.fr) + '">' + fmtPct(st.fr) + '</span></td>' +
+        '<td class="' + erCls + '">' + fmtR(st.er) + '</td>' +
+        '<td' + (st.pairs_n ? '' : ' class="muted"') + '>' + esc(st.pairs_n) + '</td>' +
+        '<td class="muted">' + esc(st.seats_n) + '</td>' +
+        '<td>' + fmtAmt(st.net_buy_side) + '</td>' +
+        '<td class="' + chgCls + '">' + chgTxt + '</td>' +
+        '<td class="l">' + (hint || '<span class="muted">—</span>') + '</td></tr>');
+    });
+    if(!out.length) out.push('<tr><td colspan="11" class="empty">该日无上榜股票</td></tr>');
+    $('#signalsTable').innerHTML = thead + '<tbody>' + out.join('') + '</tbody>';
+    var nRisk = d.stocks.filter(function(s){ return !!s.limit_up; }).length;
+    var nReal = d.stocks.filter(function(s){ return s.realized_r != null; }).length;
+    $('#signalsMeta').innerHTML = '榜单日 ' + esc(d.anchor) + ' ｜ 上榜股票 ' +
+      d.stocks.length + ' 只（一字风险 ' + nRisk +
+      (nReal ? '，已实现收益 ' + nReal + ' 只' : '') +
+      '）｜ 口径：若明天 T+1 开盘想跟买值不值得——按当日净买入席位（>100万）' +
+      '的历史战绩打分：<b>胜率40 / 状态30 / 期望20 / 联动10</b>，满分 100 降序；' +
+      '点击股票名进入「最新榜单」查席位明细';
+    $('#signalsFoot').innerHTML =
+      '综合分（满分100）＝ 胜率40 ＋ 状态30 ＋ 期望20 ＋ 联动10：' +
+      '<b>胜率40</b>＝40×WR，WR＝Σ(席位全历史胜率×买入额)/Σ买入额' +
+      '（全历史截至 ' + esc(d.anchor) + '，有效样本≥5 的席位参与，防未来数据）<br>' +
+      '<b>状态30</b>＝30×FR，FR＝Σ(席位近20笔胜率×买入额)/Σ(状态可算席位买入额)，' +
+      '近20笔＝该席位全部净买入记录倒序、跳过一字与 pending 后前 20 笔的胜占比，' +
+      '状态样本≥5 才参与<br>' +
+      '<b>期望20</b>＝clamp(ER×10, −20, +20)，ER＝Σ(席位全历史平均跟风×买入额)/Σ买入额' +
+      '（跟风收益：T+1开盘买入、T+2收盘卖出）；<b>联动10</b>＝min(强联动对同现数×5, 10)，' +
+      '强联动对＝联动席位页 lift≥10 且共同次数≥8 的对，同现＝两席位当日都净买入该股<br>' +
+      '⚠ 一字风险＝T 日已涨停（主板≥9.7%／创业板·科创板≥19.7%／北交所≥29%／ST≥4.7%），' +
+      'T+1 大概率一字开盘买不到；期望跟风 正红（看涨）负绿（看跌）；' +
+      '回看历史（#/signals?anchor=日期）时「已实现」列示信号日跟风实际收益，可对照信号对错<br>' +
+      '信号＝历史统计，不构成任何投资建议';
+  }
+
   // ---------- 路由 ----------
   function setTabs(which){
     $('#tabMatrix').classList.toggle('on', which === 'matrix');
+    $('#tabBoard').classList.toggle('on', which === 'board');
+    $('#tabSignals').classList.toggle('on', which === 'signals');
+    $('#tabPairs').classList.toggle('on', which === 'pairs');
     $('#tabSeat').classList.toggle('on', which === 'seat');
   }
   function route(){
@@ -461,14 +768,59 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
     if(m){
       var code = decodeURIComponent(m[1]);
       $('#viewMatrix').hidden = true;
+      $('#viewBoard').hidden = true;
+      $('#viewSignals').hidden = true;
+      $('#viewPairs').hidden = true;
       $('#viewSeat').hidden = false;
       setTabs('seat');
       if(!state.seat || state.seat.dept_code !== code){
         loadSeat(code);
       }
+    }else if(h === '#/board' || h.indexOf('#/board?') === 0){
+      $('#viewMatrix').hidden = true;
+      $('#viewSeat').hidden = true;
+      $('#viewSignals').hidden = true;
+      $('#viewPairs').hidden = true;
+      $('#viewBoard').hidden = false;
+      setTabs('board');
+      state.seat = null;
+      if(!state.board) loadBoard();
+    }else if(h === '#/signals' || h.indexOf('#/signals?') === 0){
+      // 支持 #/signals?anchor=YYYY-MM-DD 回看历史榜单日的信号
+      $('#viewMatrix').hidden = true;
+      $('#viewSeat').hidden = true;
+      $('#viewBoard').hidden = true;
+      $('#viewPairs').hidden = true;
+      $('#viewSignals').hidden = false;
+      setTabs('signals');
+      state.seat = null;
+      var want = null;
+      var qi = h.indexOf('?');
+      if(qi >= 0){
+        h.substring(qi + 1).split('&').forEach(function(kv){
+          var p = kv.split('=');
+          if(p[0] === 'anchor' && p[1]) want = decodeURIComponent(p[1]);
+        });
+      }
+      if(!state.signals || state.signalsAnchor !== want){
+        state.signalsAnchor = want;
+        loadSignals(want);
+      }
+    }else if(h === '#/pairs' || h.indexOf('#/pairs?') === 0){
+      $('#viewMatrix').hidden = true;
+      $('#viewSeat').hidden = true;
+      $('#viewBoard').hidden = true;
+      $('#viewSignals').hidden = true;
+      $('#viewPairs').hidden = false;
+      setTabs('pairs');
+      state.seat = null;
+      if(!state.pairs) loadPairs();
     }else{
       $('#viewMatrix').hidden = false;
       $('#viewSeat').hidden = true;
+      $('#viewBoard').hidden = true;
+      $('#viewSignals').hidden = true;
+      $('#viewPairs').hidden = true;
       setTabs('matrix');
       state.seat = null;
       if(!state.matrix) loadMatrix();
