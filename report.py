@@ -2,8 +2,8 @@
 """营业部（席位）胜率统计。
 
 用法:
-  python3 report.py                          # 默认买入榜、有效样本>=20、前30
-  python3 report.py --side sell --min-count 3 --days 30 --top 20
+  python3 report.py                          # 默认有效样本>=20、前30
+  python3 report.py --min-count 3 --days 30 --top 20
 
 统计与渲染拆分为可 import 的函数（daily.py / trend.py 复用）：
   get_d1_map / build_stats / build_stats_multi / rank_rows / render_rows / fmt_amt
@@ -160,7 +160,7 @@ def get_returns(conn, allow_rebuild=True):
     blocked 列的旧结构时在此自动重建后重读（首次运行自动迁移，保证向后兼容）。
     allow_rebuild=False（webapp 只读连接用）：表为空/缺表时直接返回空映射，
     不触发 rebuild/DROP（只读连接也写不进），调用方按空数据展示。
-    blocked 记录（一字）的 r 值照常返回（供 sell 侧与展示用），buy 侧聚合
+    blocked 记录（一字）的 r 值照常返回（供展示用），统计聚合
     请另行配合 get_blocked 剔除。"""
     if allow_rebuild:
         _ensure_returns_schema(conn)
@@ -177,32 +177,30 @@ def get_returns(conn, allow_rebuild=True):
 def get_blocked(conn):
     """返回 {(trade_date, code)}：T+1 开盘≈涨停（一字/秒板，跟风买不到）集合。
 
-    仅用于 buy 侧聚合剔除（一字买入不可成交）；sell 侧不受影响（涨停卖出
-    仍可成交）。单次 SELECT + set 查找 O(1)，性能开销可忽略。"""
+    用于统计聚合剔除（一字买入不可成交）。单次 SELECT + set 查找 O(1)，
+    性能开销可忽略。"""
     _ensure_returns_schema(conn)
     return set((td, code) for td, code in conn.execute(
         'SELECT trade_date, code FROM returns WHERE blocked = 1'))
 
 
-def build_stats_multi(conn, side, cutoffs, end=None, r_map=None, blocked=None):
+def build_stats_multi(conn, cutoffs, end=None, r_map=None, blocked=None):
     """一次扫描同时计算多个下界窗口的按席位统计（daily.py 多窗口矩阵复用）。
 
-    胜负与均值均基于跟风收益 r（get_returns）：买入榜胜 = r>0，卖出榜胜 = r<0；
-    r 为 None（K线不足2根：停牌/新上市/价格未回填）计为 pending，不计入胜率；
-    buy 侧另有 blocked（T+1 开盘≈涨停，一字买不到）单独计数、不进分母，
-    sell 侧不剔除（涨停卖出仍可成交）。
+    只统计买入侧（buy_amt>0 的记录）。胜负与均值均基于跟风收益 r（get_returns）：
+    胜 = r>0；r 为 None（K线不足2根：停牌/新上市/价格未回填）计为 pending，
+    不计入胜率；blocked（T+1 开盘≈涨停，一字买不到）单独计数、不进分母。
     cutoffs: 下界日期列表，元素为 'YYYY-MM-DD' 或 None（不限下界）。
     r_map: 可复用的 get_returns 结果（webapp.py 跨请求缓存用），None 时现场计算。
-    blocked: 可复用的 get_blocked 结果（buy 侧剔除用），None 且 side=buy 时现场计算。
+    blocked: 可复用的 get_blocked 结果（剔除用），None 时现场计算。
     返回 dict: cutoff -> (agg, 总记录数, pending数, blocked数)，与 build_stats
     单次返回值同构。SQL 只按各窗口中最小的下界过滤，行级再按各 cutoff 分桶累加。"""
     if r_map is None:
         r_map = get_returns(conn)
-    if side == 'buy' and blocked is None:
+    if blocked is None:
         blocked = get_blocked(conn)
     cutoffs = list(cutoffs)
-    sql = ('SELECT trade_date, code, dept_code, dept_name, buy_amt, sell_amt '
-           'FROM seats')
+    sql = ('SELECT trade_date, code, dept_code, dept_name, buy_amt FROM seats')
     conds, params = [], []
     # None 表示不限下界，此时 SQL 不能加下界（否则全历史窗口会被截断）
     lower = None if None in cutoffs else min(cutoffs)
@@ -224,7 +222,7 @@ def build_stats_multi(conn, side, cutoffs, end=None, r_map=None, blocked=None):
     pendings = dict.fromkeys(cutoffs, 0)
     blockeds = dict.fromkeys(cutoffs, 0)
     for row in conn.execute(sql, params):
-        amt = row['buy_amt'] if side == 'buy' else row['sell_amt']
+        amt = row['buy_amt']
         if not amt or amt <= 0:
             continue
         r = r_map.get((row['trade_date'], row['code']))
@@ -237,25 +235,24 @@ def build_stats_multi(conn, side, cutoffs, end=None, r_map=None, blocked=None):
             a['amt'] += amt
             if r is None:
                 pendings[c] += 1
-            elif side == 'buy' and (row['trade_date'], row['code']) in blocked:
+            elif (row['trade_date'], row['code']) in blocked:
                 blockeds[c] += 1
             else:
                 a['valid'] += 1
                 a['r_sum'] += r
-                if (side == 'buy' and r > 0) or (side == 'sell' and r < 0):
+                if r > 0:
                     a['wins'] += 1
     return {c: (aggs[c], totals[c], pendings[c], blockeds[c]) for c in cutoffs}
 
 
-def build_stats(conn, side, cutoff=None, end=None):
-    """按席位聚合统计。返回 (agg, 总记录数, pending数, blocked数)。
+def build_stats(conn, cutoff=None, end=None):
+    """按席位聚合统计（买入侧）。返回 (agg, 总记录数, pending数, blocked数)。
 
     agg: dept_code -> {code, name, count, valid, wins, r_sum, amt}，胜负/均值
-    基于跟风收益 r（T+1开盘买入、T+2收盘卖出；买入胜 = r>0，卖出胜 = r<0）。
-    blocked（一字，仅 buy 侧剔除）与 pending 均不进分母。cutoff/end 为
-    trade_date 下/上界（含端点），None 表示不限。
-    side=buy 只计 buy_amt>0 的记录，side=sell 只计 sell_amt>0 的记录。"""
-    return build_stats_multi(conn, side, [cutoff], end)[cutoff]
+    基于跟风收益 r（T+1开盘买入、T+2收盘卖出；胜 = r>0）。
+    blocked（一字）与 pending 均不进分母。cutoff/end 为
+    trade_date 下/上界（含端点），None 表示不限。只计 buy_amt>0 的记录。"""
+    return build_stats_multi(conn, [cutoff], end)[cutoff]
 
 
 def min_count_type(s):
@@ -279,11 +276,10 @@ def rank_rows(agg, min_count, top):
     return rows[:top]
 
 
-def render_rows(rows, side, amt_col=None):
+def render_rows(rows, amt_col=None):
     """渲染榜单表格，返回行列表（首行为表头）。"""
-    side_name = '买入' if side == 'buy' else '卖出'
     if amt_col is None:
-        amt_col = '累计买入' if side == 'buy' else '累计卖出'
+        amt_col = '累计买入'
     header = (_pad('#', 4) + _pad('营业部/席位', NAME_W) + '  ' + _pad('次数', 6)
               + _pad('有效', 6) + _pad('胜', 5) + _pad('胜率%', 8)
               + _pad('平均跟风%', 10) + amt_col)
@@ -305,8 +301,6 @@ def n_qualified(agg, min_count):
 
 def main():
     ap = argparse.ArgumentParser(description='龙虎榜席位胜率统计')
-    ap.add_argument('--side', choices=['buy', 'sell'], default='buy',
-                    help='buy=买入榜(买额>0)，sell=卖出榜(卖额>0)，默认 buy')
     ap.add_argument('--min-count', type=min_count_type, default=20,
                     help='最小有效样本数，默认 20')
     ap.add_argument('--days', type=int, default=0,
@@ -325,26 +319,22 @@ def main():
         if args.days > 0:
             cutoff = fmt_date(parse_date(latest) - timedelta(days=args.days))
 
-        agg, total, pending, blocked_n = build_stats(conn, args.side, cutoff)
+        agg, total, pending, blocked_n = build_stats(conn, cutoff)
     finally:
         conn.close()
 
     rows = rank_rows(agg, args.min_count, args.top)
 
-    side_name = '买入' if args.side == 'buy' else '卖出'
-    lines = render_rows(rows, args.side)
+    lines = render_rows(rows)
     for line in lines:
         print(line)
     print('-' * _w(lines[0]))
-    blk_part = ('，开盘≈涨停(买不到) %d 条（T+1开盘即≈涨停，跟风买不到，未计入买入胜率）'
-                % blocked_n) if args.side == 'buy' else ''
-    print('统计区间: %s ~ %s%s ｜ %s榜共 %d 条席位记录，pending %d 条（K线不足2根：停牌/新上市/价格未回填，未计入胜率）%s'
+    blk_part = '，开盘≈涨停(买不到) %d 条（T+1开盘即≈涨停，跟风买不到，未计入买入胜率）' % blocked_n
+    print('统计区间: %s ~ %s%s ｜ 买入榜共 %d 条席位记录，pending %d 条（K线不足2根：停牌/新上市/价格未回填，未计入胜率）%s'
           % (cutoff or '最早', latest,
-             '（最近%d自然日）' % args.days if cutoff else '', side_name,
+             '（最近%d自然日）' % args.days if cutoff else '',
              total, pending, blk_part))
-    print('胜率口径：%s = 跟风收益 %s 0 的记录占比（跟风收益：T+1开盘买入、T+2收盘卖出，基于 prices 日K前复权）%s'
-          % (side_name + '胜率', '>' if args.side == 'buy' else '<',
-             '；开盘≈涨停（一字）记录买入侧不计入' if args.side == 'buy' else ''))
+    print('胜率口径：买入胜率 = 跟风收益 > 0 的记录占比（跟风收益：T+1开盘买入、T+2收盘卖出，基于 prices 日K前复权）；开盘≈涨停（一字）记录不计入')
     print('有效样本>=%d 的席位共 %d 个，显示前 %d 个'
           % (args.min_count, n_qualified(agg, args.min_count), args.top))
 

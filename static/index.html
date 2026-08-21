@@ -23,7 +23,7 @@ nav{display:flex;gap:6px}
 .tab:hover{color:var(--text);background:var(--panel2)}
 .tab.on{color:var(--text);background:var(--panel2);border:1px solid var(--border)}
 main{padding:0 24px 40px;max-width:1400px;margin:0 auto}
-.cards{display:grid;grid-template-columns:repeat(6,minmax(140px,1fr));gap:12px;
+.cards{display:grid;grid-template-columns:repeat(5,minmax(140px,1fr));gap:12px;
   padding:16px 0 4px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:8px;
   padding:12px 14px;min-width:0}
@@ -34,10 +34,6 @@ main{padding:0 24px 40px;max-width:1400px;margin:0 auto}
   overflow:hidden;text-overflow:ellipsis}
 .good{color:var(--green)} .bad{color:var(--red)} .muted{color:var(--muted)}
 .controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:16px 0 10px}
-.seg{display:flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
-.seg button{background:transparent;border:0;color:var(--muted);padding:6px 16px;
-  cursor:pointer;font-size:13px}
-.seg button.on{background:var(--panel2);color:var(--text);font-weight:600}
 label.inline{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
 input[type=number],input[type=search]{background:var(--panel);border:1px solid var(--border);
   border-radius:6px;color:var(--text);padding:6px 10px;font-size:13px;outline:none}
@@ -100,10 +96,6 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
 
   <section id="viewMatrix">
     <div class="controls">
-      <div class="seg" id="sideSeg">
-        <button data-side="buy" class="on">买入榜</button>
-        <button data-side="sell">卖出榜</button>
-      </div>
       <label class="inline">最小有效样本
         <input id="minCount" type="number" min="1" step="1" value="20">
       </label>
@@ -146,7 +138,7 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
   var WIN_COLS = [['w30','近30天'],['w90','近90天'],['w180','近半年'],
                   ['w365','近1年'],['all','累计']];
   var MIN_CELL = 3;   // 样本<3 显示 ·，同 daily.py MIN_CELL
-  var state = {side:'buy', minCount:20, search:'', sortKey:null, sortDir:-1,
+  var state = {minCount:20, search:'', sortKey:null, sortDir:-1,
                matrix:null, seat:null, lastSeat:null, overview:null};
 
   // ---------- 基础工具 ----------
@@ -219,11 +211,9 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       {num:fmtR(o.buy.avg_r), lbl:'买入榜平均跟风收益',
        sub:'T+1开盘买入、T+2收盘卖出',
        cls:o.buy.avg_r > 0 ? 'good' : (o.buy.avg_r < 0 ? 'bad' : '')},
-      {num:fmtPct(o.sell.win_rate), lbl:'卖出榜整体胜率',
-       sub:'有效 ' + o.sell.valid + ' ／ pending ' + o.sell.pending},
       {num:String(o.pending), lbl:'Pending（整体市场温度）',
        sub:'近30天上榜 股·日 中K线不足2根'},
-      {num:String(o.buy.blocked != null ? o.buy.blocked : o.buy_blocked),
+      {num:String(o.buy.blocked),
        lbl:'开盘涨停买不到',
        sub:'近30天买入侧 一字/T+1开盘≈涨停，不计胜率'}
     ];
@@ -232,8 +222,7 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
 
   // ---------- 矩阵页 ----------
   function loadMatrix(){
-    var url = '/api/matrix?side=' + state.side +
-              '&min_count=' + state.minCount + '&top=100';
+    var url = '/api/matrix?min_count=' + state.minCount + '&top=100';
     $('#matrixMeta').textContent = '加载中…';
     fetchJSON(url).then(function(d){
       state.matrix = d;
@@ -327,8 +316,7 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
     tbody.innerHTML = out.join('');
     tbody.querySelectorAll('tr.rowlink').forEach(function(tr){
       tr.addEventListener('click', function(){
-        location.hash = '#/seat/' + encodeURIComponent(tr.getAttribute('data-code')) +
-                        '?side=' + state.side;
+        location.hash = '#/seat/' + encodeURIComponent(tr.getAttribute('data-code'));
       });
     });
     $('#matrixMeta').textContent = '锚点 ' + d.anchor + ' ｜ 有效样本≥' +
@@ -339,20 +327,18 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       }).join(' ｜ ') + ' ｜ 累计 ' + d.first_date + ' ~ ' + d.anchor + '（全历史）<br>' +
       'pending（K线不足2根，不计胜率）：近30天 ' + d.pending.w30 +
       ' ／ 累计 ' + d.pending.all + ' 条' +
-      (d.side === 'buy' ?
-        ' ｜ 一字（T+1开盘≈涨停，买不到，不计胜率）：近30天 ' + d.blocked.w30 +
-        ' ／ 累计 ' + d.blocked.all + ' 条' : '') + ' ｜ ' +
-      '胜 = 跟风收益 ' + (d.side === 'buy' ? '&gt;' : '&lt;') +
-      ' 0（T+1开盘买入、T+2收盘卖出，基于 prices 日K前复权）';
+      ' ｜ 一字（T+1开盘≈涨停，买不到，不计胜率）：近30天 ' + d.blocked.w30 +
+      ' ／ 累计 ' + d.blocked.all + ' 条 ｜ ' +
+      '胜 = 跟风收益 &gt; 0（T+1开盘买入、T+2收盘卖出，基于 prices 日K前复权）';
   }
 
   // ---------- 席位详情页 ----------
-  function loadSeat(code, side){
+  function loadSeat(code){
     $('#seatTitle').innerHTML = '加载中…';
-    fetchJSON('/api/seat?dept_code=' + encodeURIComponent(code) + '&side=' + side)
+    fetchJSON('/api/seat?dept_code=' + encodeURIComponent(code))
       .then(function(d){
         state.seat = d;
-        state.lastSeat = {code:code, side:side};
+        state.lastSeat = {code:code};
         renderSeat();
       }).catch(function(e){
         state.seat = null;
@@ -367,7 +353,7 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
     var d = state.seat;
     if(!d) return;
     $('#seatTitle').innerHTML = esc(d.dept_name) +
-      '<span class="badge">' + (d.side === 'buy' ? '买入榜' : '卖出榜') + '</span>' +
+      '<span class="badge">买入榜</span>' +
       '<span class="badge">' + esc(d.dept_code) + '</span>';
     var s = d.summary;
     var rollTxt = s.roll20.win_rate != null ? fmtPct(s.roll20.win_rate) :
@@ -378,22 +364,20 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       {num:fmtPct(s.win_rate), lbl:'累计胜率', cls:rateCls(s.win_rate),
        sub:s.wins + ' 胜 ／ ' + s.valid + ' 有效'},
       {num:String(s.count), lbl:'总笔数',
-       sub:'pending ' + s.pending + '（不计胜率）' +
-           (d.side === 'buy' ? ' ／ 一字 ' + (s.blocked || 0) : '')},
+       sub:'pending ' + s.pending + '（不计胜率） ／ 一字 ' + (s.blocked || 0)},
       {num:fmtR(s.avg_r), lbl:'平均跟风收益',
        cls:s.avg_r > 0 ? 'good' : (s.avg_r < 0 ? 'bad' : ''),
        sub:'T+1开盘买入、T+2收盘卖出'},
       {num:rollTxt, lbl:'近20笔滚动胜率', sub:rollSub},
-      {num:fmtAmt(s.amt), lbl:(d.side === 'buy' ? '累计买入' : '累计卖出') + '金额',
+      {num:fmtAmt(s.amt), lbl:'累计买入金额',
        sub:d.range.first + ' ~ ' + d.range.last}
     ];
     $('#seatSummary').innerHTML = cards.map(cardHtml).join('');
     renderChart();
     renderTrades();
-    $('#seatFoot').textContent = '口径同 trend.py --seat：胜 = 跟风收益 ' +
-      (d.side === 'buy' ? '>' : '<') + ' 0；pending 行（K线不足2根）沿用此前累计值，' +
-      '图表中滚动线未满 20 笔有效记录时不绘制' +
-      (d.side === 'buy' ? '；一字 = T+1开盘≈涨停（买不到），不计入胜率，跟风%仅供参考' : '') + '.';
+    $('#seatFoot').textContent = '口径同 trend.py --seat：胜 = 跟风收益 > 0；' +
+      'pending 行（K线不足2根）沿用此前累计值，图表中滚动线未满 20 笔有效记录时不绘制' +
+      '；一字 = T+1开盘≈涨停（买不到），不计入胜率，跟风%仅供参考.';
   }
   function renderChart(){
     var d = state.seat, trades = d.trades;
@@ -446,10 +430,10 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       '<text x="' + (L + 2) + '" y="' + (T - 9) + '">胜率%（0 – 100）</text>' + g + '</svg>';
   }
   function renderTrades(){
-    var d = state.seat, side = d.side;
+    var d = state.seat;
     var thead = '<tr><th class="l">#</th><th class="l">日期</th>' +
-      '<th class="l">代码</th><th class="l">股票名</th><th>' +
-      (side === 'buy' ? '买入额' : '卖出额') + '</th><th>跟风%</th><th>胜负</th></tr>';
+      '<th class="l">代码</th><th class="l">股票名</th>' +
+      '<th>买入额</th><th>跟风%</th><th>胜负</th></tr>';
     $('#tradesTable').querySelector('thead').innerHTML = thead;
     var out = [];
     d.trades.forEach(function(t, i){
@@ -457,13 +441,12 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       var cls = (isBlk || t.win == null) ? 'muted' : (t.win ? 'good' : 'bad');
       var rTxt = t.r == null ? '—' : fmtR(t.r);
       var mark = isBlk ? '一字' : (t.win == null ? '—' : (t.win ? '胜' : '负'));
-      var amt = side === 'buy' ? t.buy_amt : t.sell_amt;
       out.push('<tr><td class="muted">' + (i+1) + '</td><td class="l">' +
         t.trade_date + '</td><td class="l">' + esc(t.code) + '</td><td class="l">' +
-        esc(t.name) + '</td><td>' + fmtAmt(amt) + '</td><td class="' + cls + '">' +
+        esc(t.name) + '</td><td>' + fmtAmt(t.buy_amt) + '</td><td class="' + cls + '">' +
         rTxt + '</td><td class="' + cls + '">' + mark + '</td></tr>');
     });
-    if(!out.length) out.push('<tr><td colspan="7" class="empty">该席位在此榜上无记录</td></tr>');
+    if(!out.length) out.push('<tr><td colspan="7" class="empty">该席位在买入榜上无记录</td></tr>');
     $('#tradesTable').querySelector('tbody').innerHTML = out.join('');
   }
 
@@ -474,16 +457,14 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
   }
   function route(){
     var h = location.hash || '#/matrix';
-    var m = h.match(/^#\/seat\/([^?]+)(?:\?(.*))?$/);
+    var m = h.match(/^#\/seat\/([^?]+)(?:\?.*)?$/);
     if(m){
-      var q = new URLSearchParams(m[2] || '');
-      var side = q.get('side') === 'sell' ? 'sell' : 'buy';
       var code = decodeURIComponent(m[1]);
       $('#viewMatrix').hidden = true;
       $('#viewSeat').hidden = false;
       setTabs('seat');
-      if(!state.seat || state.seat.dept_code !== code || state.seat.side !== side){
-        loadSeat(code, side);
+      if(!state.seat || state.seat.dept_code !== code){
+        loadSeat(code);
       }
     }else{
       $('#viewMatrix').hidden = false;
@@ -495,17 +476,6 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
   }
 
   // ---------- 事件绑定 ----------
-  $('#sideSeg').querySelectorAll('button').forEach(function(btn){
-    btn.addEventListener('click', function(){
-      var side = btn.getAttribute('data-side');
-      if(side === state.side) return;
-      state.side = side;
-      $('#sideSeg').querySelectorAll('button').forEach(function(b){
-        b.classList.toggle('on', b === btn);
-      });
-      loadMatrix();
-    });
-  });
   $('#minCount').addEventListener('change', function(){
     var v = parseInt(this.value, 10);
     if(isNaN(v) || v < 1) v = 5;
@@ -521,8 +491,7 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
   $('#tabSeat').addEventListener('click', function(e){
     e.preventDefault();   // href=#/seat 不带 code，改为手动导航或提示
     if(state.lastSeat){
-      location.hash = '#/seat/' + encodeURIComponent(state.lastSeat.code) +
-                       '?side=' + state.lastSeat.side;
+      location.hash = '#/seat/' + encodeURIComponent(state.lastSeat.code);
     }else{
       toast('请先从胜率矩阵中点击某个席位行');
     }

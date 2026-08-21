@@ -17,19 +17,18 @@ python3 prices.py --backfill          # stocks 全部去重 code，beg=库内最
 python3 prices.py --date 2025-12-19  # 只拉该日上榜 code，beg=该日
 
 # 3. 席位胜率统计
-python3 report.py                          # 默认：买入榜、有效样本>=20、前30
-python3 report.py --side sell --min-count 3 --days 30 --top 20
+python3 report.py                          # 默认：有效样本>=20、前30
+python3 report.py --min-count 3 --days 30 --top 20
 
 # 4. 当日快照（fetch.py 抓取成功后也会自动生成）
-python3 daily.py --side buy --min-count 5 --top 30   # 输出 reports/<最新交易日>.txt
+python3 daily.py --min-count 5 --top 30   # 输出 reports/<最新交易日>.txt
 
 # 5. 席位胜率趋势
-python3 trend.py --seat 茅台路 --side buy                          # 单席位逐笔时间序列（累计+近20笔滚动胜率）
-python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # 头部席位滚动胜率矩阵
+python3 trend.py --seat 茅台路                   # 单席位逐笔时间序列（累计+近20笔滚动胜率）
+python3 trend.py --top 8 --min-count 10 --window 30 --freq month  # 头部席位滚动胜率矩阵
 ```
 
 参数说明（report.py）：
-- `--side buy|sell`：buy 统计买入榜（`seats.buy_amt > 0`），sell 统计卖出榜（`sell_amt > 0`）
 - `--min-count N`：席位最小有效样本数（跟风收益非 pending 的记录数），默认 20
 - `--days N`：只看最近 N 个自然日（以库内最新交易日为锚往回推），0 = 全部
 - `--top N`：显示前 N 名，默认 30
@@ -37,7 +36,7 @@ python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # �
 参数说明（daily.py）：生成 `reports/YYYY-MM-DD.txt`（YYYY-MM-DD = 库内最新交易日，目录自动创建），含两张表：
 - 「表1 多窗口胜率矩阵」：行=席位，列=近30天/近90天/近半年/近1年/累计；窗口=锚点日往前推 30/90/180/365 个自然日（trade_date >= 锚点日-N）。单元格 = 胜率%(有效次数)，该窗口有效样本<3 显示 `·`。入选与排序：近30天窗口有效样本 ≥ min_count，按近30天胜率降序（并列按有效次数降序），取前 top
 - 「表2 累计榜」：全历史累计榜，格式与口径同 report.py
-- `--side buy|sell` 同 report.py；`--min-count N`（作用于近30天窗口）、`--top N` 含义同 report.py；表头带生成时间/锚点日/side/筛选条件，表尾注明口径
+- `--min-count N`（作用于近30天窗口）、`--top N` 含义同 report.py；表头带生成时间/锚点日/筛选条件，表尾注明口径
 - fetch.py 入库成功后自动生成当日快照（import daily.generate，失败仅打一行警告，不影响抓取）
 
 参数说明（trend.py，两种模式二选一）：
@@ -48,7 +47,7 @@ python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # �
 ## 数据口径
 
 - **stocks 表**：每日榜单股票，一股一上榜原因一行（主键 trade_date + code + change_type）。金额单位为元；`d1/d2/d5/d10` 为旧口径字段（上榜后 T+1/T+2/T+5/T+10 收盘涨跌幅 %，NULL 表示尚未到该日或停牌），保留供对照，胜率计算已不使用。
-- **seats 表**：席位（营业部）明细，主键 trade_date + code + dept_code。买入、卖出两张报表分别抓取后在内存合并：同一席位同一股因多个上榜原因重复出现时金额取 **MAX**（非求和），`net = buy - sell` 重算。
+- **seats 表**：席位（营业部）明细，主键 trade_date + code + dept_code。买入、卖出两张报表分别抓取后在内存合并：同一席位同一股因多个上榜原因重复出现时金额取 **MAX**（非求和），`net = buy - sell` 重算。`sell_amt` 照常抓取入库（信息保留），但胜率统计与展示仅使用买入侧。
 - **prices 表**：个股日K线（腾讯 ifzq / 东方财富 push2his 双源故障转移，均前复权；搜狐/新浪为不复权源已不默认启用），主键 code + trade_date，仅存日期/开/收。由 `prices.py` 或 fetch.py 的日K钩子维护；跟风收益全部基于该表计算。
 - 每次抓取某日 = 事务内先 DELETE 当日再 INSERT，**幂等**，可放心重跑；prices 表写入为 INSERT OR REPLACE，同样幂等。
 
@@ -58,9 +57,9 @@ python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # �
 
 - **跟风收益 r** = 该股榜单日 T 之后第 2 根日K收盘 / 第 1 根日K开盘 - 1（即 **T+1 开盘买入、T+2 收盘卖出**，前复权）
 - 用该股自身日K序列，天然处理停牌：停牌时第 1 根 = 复牌那根（即“能买到的第一个开盘价”）；停牌多日时该口径为近似，可接受
-- **买入胜率** = 买入榜记录中 `r > 0` 的占比；**卖出胜率** = 卖出榜记录中 `r < 0` 的占比（卖出后下跌即卖对）
+- **买入胜率** = 买入榜记录中 `r > 0` 的占比
 - **pending** = K线不足 2 根（停牌/新上市/价格未回填）→ r 为 None，不计入胜率；“有效样本”即 r 非 None 的记录数
-- **开盘≈涨停（一字，仅买入侧剔除）**：跟风者按 T+1 开盘价买入，但若 T+1 开盘即≈涨停（一字/秒板），散户实际买不到，该记录不计入买入胜率（避免虚胜）。判定：涨幅 = T+1开盘价（prices 第1根K的 open）/ T收盘价（stocks.close_price）- 1 ≥ 板块涨停阈值 - 容差 eps。阈值：代码 30/68 开头 20%、92/43/83/87/88 开头（北交所）30%、名称含 ST 5%、其余 10%（板块优先于 ST）；容差 eps = 0.3% + 1.2分钱/T收盘价（低价股 1 分钱舍入放大；T收盘价≤0 时 eps=0.3%）。仅影响 buy 侧统计；sell 侧保留（涨停卖出仍可成交）；r 值照常存储与展示（供参考），blocked 记录在买入侧与 pending 同等对待（不进分母），CLI/快照/前端中以“一字”标注
+- **开盘≈涨停（一字，剔除）**：跟风者按 T+1 开盘价买入，但若 T+1 开盘即≈涨停（一字/秒板），散户实际买不到，该记录不计入买入胜率（避免虚胜）。判定：涨幅 = T+1开盘价（prices 第1根K的 open）/ T收盘价（stocks.close_price）- 1 ≥ 板块涨停阈值 - 容差 eps。阈值：代码 30/68 开头 20%、92/43/83/87/88 开头（北交所）30%、名称含 ST 5%、其余 10%（板块优先于 ST）；容差 eps = 0.3% + 1.2分钱/T收盘价（低价股 1 分钱舍入放大；T收盘价≤0 时 eps=0.3%）。r 值照常存储与展示（供参考），blocked 记录与 pending 同等对待（不进分母），CLI/快照/前端中以“一字”标注
 - 旧口径（d1 = T+1 收盘涨幅，可直接“T 收盘买入”并不真实）字段与逻辑保留在 stocks 表与 fetch.py，仅供对照
 - 金额显示：≥1 亿按亿（2 位小数），否则按万（0 位小数）
 
@@ -74,8 +73,8 @@ python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # �
 python3 webapp.py        # http://127.0.0.1:8787/
 ```
 
-- 顶部概览卡片：窗口内上榜数、买入/卖出榜整体胜率与平均跟风收益、pending 数
-- 矩阵页：多窗口胜率（近30/90/180/365天/累计），买卖切换、样本筛选、搜索、表头排序，点击行进席位详情
+- 顶部概览卡片：窗口内上榜数、买入榜整体胜率与平均跟风收益、pending 数
+- 矩阵页：多窗口胜率（近30/90/180/365天/累计），样本筛选、搜索、表头排序，点击行进席位详情
 - 席位详情页：摘要 + 累计/近20笔滚动胜率双折线（手写 SVG）+ 逐笔明细
 - 零外部依赖（无 CDN，代理环境可用），统计复用 report.py，数字与命令行一致
 - 首次请求约 7s（价格全表扫描），60s 内有内存缓存

@@ -10,7 +10,7 @@
 - 统计全部复用 report.py 现有函数（build_stats_multi / rank_rows / n_qualified /
   get_returns / get_blocked）与 trend.py 的胜负口径（is_win / SEAT_WINDOW），
   保证与 CLI 数字一致；seat 逐笔口径同 trend.load_seat_records；
-  一字（T+1开盘≈涨停，买不到）仅剔 buy 侧统计，sell 侧不受影响；
+  一字（T+1开盘≈涨停，买不到）剔出统计不计胜率；
 - lhb.db 经 common.connect() 只读使用（复用其 timeout=30）；
 - get_returns 的 r_map（最贵一步，现读物化表 returns）为模块级单例，所有
   endpoint 共享同一份，并发首访只算一次（threading.Lock 双检）；get_blocked
@@ -18,16 +18,16 @@
   300 秒内存 TTL 缓存；库更新后重启进程即可（或等 TTL 过期）。
 
 API:
-  GET /api/matrix?side=buy&min_count=20&top=100&anchor=YYYY-MM-DD(可选)
-      多窗口胜率矩阵：行按累计(all)窗口胜率降序（同 report.py rank_rows），
+  GET /api/matrix?min_count=20&top=100&anchor=YYYY-MM-DD(可选)
+      多窗口胜率矩阵（买入侧）：行按累计(all)窗口胜率降序（同 report.py rank_rows），
       列 w30/w90/w180/w365/all 各含 {win_rate, valid, wins, avg_r}，
-      另带双边累计金额、窗口下界日期、各窗口 pending/blocked（一字，仅 buy）总数。
-  GET /api/seat?dept_code=XXX&side=buy&anchor=YYYY-MM-DD(可选)
-      单席位详情：summary（累计/近20笔滚动，含 blocked 一字数）+ trades 逐笔
-      （含 blocked 字段，一字行 win=null）+ series 双曲线数据。
+      另带双边累计金额、窗口下界日期、各窗口 pending/blocked（一字）总数。
+  GET /api/seat?dept_code=XXX&anchor=YYYY-MM-DD(可选)
+      单席位详情（买入侧）：summary（累计/近20笔滚动，含 blocked 一字数）+ trades 逐笔
+      （含 blocked 字段，一字行 win=null，双边金额保留展示）+ series 双曲线数据。
   GET /api/overview?days=30
-      概览卡片：窗口内上榜股票数、席位记录数、买/卖榜整体胜率与平均跟风收益、
-      pending、buy_blocked（近30天买入侧一字数）。
+      概览卡片：窗口内上榜股票数、席位记录数、买入榜整体胜率与平均跟风收益、
+      pending、buy_blocked（近30天一字数）。
 """
 import json
 import os
@@ -167,13 +167,6 @@ def _latest_date(conn):
     return v
 
 
-def _param_side(params):
-    side = params.get('side', 'buy')
-    if side not in ('buy', 'sell'):
-        raise ApiError('side 只能是 buy 或 sell')
-    return side
-
-
 def _param_int(params, name, default, lo, hi):
     raw = params.get(name)
     if raw is None or raw == '':
@@ -208,7 +201,7 @@ def _cell(a):
             'avg_r': round(a['r_sum'] * 100.0 / v, 4) if v else None}
 
 
-def _matrix(side, min_count, top, anchor_raw):
+def _matrix(min_count, top, anchor_raw):
     conn = _open_conn()
     try:
         anchor = _checked_date(anchor_raw) if anchor_raw else _latest_date(conn)
@@ -218,13 +211,14 @@ def _matrix(side, min_count, top, anchor_raw):
             'SELECT MIN(trade_date) FROM seats WHERE trade_date <= ?',
             (anchor,)).fetchone()[0] or anchor
         r_map = _returns_cached(conn)
-        b_map = _blocked_cached(conn) if side == 'buy' else None
-        stats = report.build_stats_multi(conn, side, cutoffs + [None],
+        b_map = _blocked_cached(conn)
+        stats = report.build_stats_multi(conn, cutoffs + [None],
                                          end=anchor, r_map=r_map,
                                          blocked=b_map)
         agg_all = stats[None][0]
         rows_src = report.rank_rows(agg_all, min_count, top)
-        # 双边累计金额（矩阵表「累计金额」列显示当前 side 的 amt，与 CLI 一致）
+        # 双边累计金额（矩阵表「累计金额」列显示买入侧 amt，与 CLI 一致；
+        # buy/sell 双向均保留展示，属信息展示非统计）
         buy_sum, sell_sum = {}, {}
         for dc, b, s in conn.execute(
                 'SELECT dept_code, SUM(buy_amt), SUM(sell_amt) FROM seats '
@@ -251,10 +245,10 @@ def _matrix(side, min_count, top, anchor_raw):
                                   cutoffs + [None]):
         windows[key] = {'label': label, 'days': n, 'cutoff': c}
         pendings[key] = stats[c][2]
-        blockeds[key] = stats[c][3]   # 一字（T+1开盘≈涨停）数，仅 buy 侧非零
+        blockeds[key] = stats[c][3]   # 一字（T+1开盘≈涨停）数
         totals[key] = stats[c][1]
 
-    return {'side': side, 'anchor': anchor, 'min_count': min_count, 'top': top,
+    return {'anchor': anchor, 'min_count': min_count, 'top': top,
             'first_date': first_all,
             'qualified': report.n_qualified(agg_all, min_count),
             'windows': windows, 'pending': pendings, 'blocked': blockeds,
@@ -262,21 +256,21 @@ def _matrix(side, min_count, top, anchor_raw):
 
 
 def api_matrix(params):
-    side = _param_side(params)
     min_count = _param_int(params, 'min_count', 20, 1, 100000)
     top = _param_int(params, 'top', 100, 1, 500)
     anchor_raw = params.get('anchor') or ''
-    return cached(('matrix', side, min_count, top, anchor_raw),
-                  lambda: _matrix(side, min_count, top, anchor_raw))
+    return cached(('matrix', min_count, top, anchor_raw),
+                  lambda: _matrix(min_count, top, anchor_raw))
 
 
 # ---------- /api/seat ----------
 
-def _seat_trades(conn, dept_code, side, r_map, end, blocked=None):
-    """该席位在 side 榜上的逐笔记录（(日期,代码) 升序）。
+def _seat_trades(conn, dept_code, r_map, end, blocked=None):
+    """该席位在买入榜（buy_amt>0）的逐笔记录（(日期,代码) 升序）。
 
-    口径同 trend.load_seat_records：只取该 side 金额>0 的行；区别是同时保留
-    buy/sell 双边金额供前端展示。blocked（一字集合）仅 buy 侧传入。"""
+    口径同 trend.load_seat_records：只取 buy_amt>0 的行；区别是同时保留
+    buy/sell 双边金额供前端展示（信息展示非统计）。blocked（一字集合）
+    用于逐笔标记。"""
     if blocked is None:
         blocked = set()
     q = ('SELECT trade_date, code, name, buy_amt, sell_amt FROM seats '
@@ -287,7 +281,7 @@ def _seat_trades(conn, dept_code, side, r_map, end, blocked=None):
         args.append(end)
     recs = []
     for row in conn.execute(q, args):
-        amt = row['buy_amt'] if side == 'buy' else row['sell_amt']
+        amt = row['buy_amt']
         if not amt or amt <= 0:
             continue
         recs.append({'trade_date': row['trade_date'], 'code': row['code'],
@@ -309,20 +303,20 @@ def _stock_name_map(conn):
     return names
 
 
-def _seat(dept_code, side, anchor_raw):
+def _seat(dept_code, anchor_raw):
     conn = _open_conn()
     try:
         _latest_date(conn)
         end = _checked_date(anchor_raw) if anchor_raw else None
         r_map = _returns_cached(conn)
-        b_set = _blocked_cached(conn) if side == 'buy' else set()
+        b_set = _blocked_cached(conn)
         row = conn.execute(
             'SELECT dept_name FROM seats WHERE dept_code = ? LIMIT 1',
             (dept_code,)).fetchone()
         if row is None:
             raise ApiError('未找到 dept_code=%s 的席位' % dept_code, 404)
         dept_name = row['dept_name'] or dept_code
-        recs = _seat_trades(conn, dept_code, side, r_map, end, b_set)
+        recs = _seat_trades(conn, dept_code, r_map, end, b_set)
         stock_names = _stock_name_map(conn)
     finally:
         conn.close()
@@ -332,7 +326,7 @@ def _seat(dept_code, side, anchor_raw):
             t['name'] = stock_names.get((t['trade_date'], t['code']), '')
 
     # 累计 + 近 SEAT_WINDOW 笔滚动（仅有效记录入窗），口径同 trend.seat_mode：
-    # pending/一字（blocked，仅 buy 侧）行沿用此前累计/滚动值，不进分母；
+    # pending/一字（blocked）行沿用此前累计/滚动值，不进分母；
     # series 与 trades 等长，滚动未满窗为 null
     window = trend.SEAT_WINDOW
     hist = deque(maxlen=window)
@@ -347,11 +341,11 @@ def _seat(dept_code, side, anchor_raw):
             blocked_n += 1
         elif r is not None:
             valid += 1
-            w = 1 if trend.is_win(side, r) else 0
+            w = 1 if trend.is_win(r) else 0
             wins += w
             r_sum += r
             hist.append(w)
-        amt_sum += (t['buy_amt'] if side == 'buy' else t['sell_amt']) or 0.0
+        amt_sum += t['buy_amt'] or 0.0
         trades.append({'trade_date': t['trade_date'], 'code': t['code'],
                        'name': t['name'], 'buy_amt': t['buy_amt'],
                        'sell_amt': t['sell_amt'],
@@ -372,7 +366,7 @@ def _seat(dept_code, side, anchor_raw):
                'roll20': {'n': n_roll, 'wins': sum(hist),
                           'win_rate': (round(sum(hist) * 100.0 / n_roll, 4)
                                        if n_roll == window else None)}}
-    return {'dept_code': dept_code, 'dept_name': dept_name, 'side': side,
+    return {'dept_code': dept_code, 'dept_name': dept_name,
             'anchor': end,
             'range': {'first': recs[0]['trade_date'] if recs else None,
                       'last': recs[-1]['trade_date'] if recs else None},
@@ -384,15 +378,14 @@ def api_seat(params):
     dept_code = params.get('dept_code')
     if not dept_code:
         raise ApiError('缺少 dept_code 参数')
-    side = _param_side(params)
     anchor_raw = params.get('anchor') or ''
-    return cached(('seat', dept_code, side, anchor_raw),
-                  lambda: _seat(dept_code, side, anchor_raw))
+    return cached(('seat', dept_code, anchor_raw),
+                  lambda: _seat(dept_code, anchor_raw))
 
 
 # ---------- /api/overview ----------
 
-def _side_totals(agg):
+def _agg_totals(agg):
     """把按席位 agg 汇总成整体口径（整体胜率/平均跟风收益/累计金额）。"""
     rec = {'records': 0, 'valid': 0, 'wins': 0, 'r_sum': 0.0, 'amt': 0.0}
     for a in agg.values():
@@ -411,20 +404,16 @@ def _overview(days):
         cutoff = fmt_date(parse_date(latest) - timedelta(days=days))
         r_map = _returns_cached(conn)
         b_map = _blocked_cached(conn)
-        res = {}
-        for side in ('buy', 'sell'):
-            agg, _total, pending, blocked_n = report.build_stats_multi(
-                conn, side, [cutoff], end=latest, r_map=r_map,
-                blocked=b_map if side == 'buy' else None)[cutoff]
-            t = _side_totals(agg)
-            res[side] = {'records': t['records'], 'valid': t['valid'],
-                         'wins': t['wins'], 'pending': pending,
-                         'blocked': blocked_n,
-                         'win_rate': (round(t['wins'] * 100.0 / t['valid'], 4)
-                                      if t['valid'] else None),
-                         'avg_r': (round(t['r_sum'] * 100.0 / t['valid'], 4)
-                                   if t['valid'] else None),
-                         'amt': round(t['amt'], 2)}
+        agg, _total, pending, blocked_n = report.build_stats_multi(
+            conn, [cutoff], end=latest, r_map=r_map, blocked=b_map)[cutoff]
+        t = _agg_totals(agg)
+        buy = {'records': t['records'], 'valid': t['valid'],
+               'wins': t['wins'], 'pending': pending, 'blocked': blocked_n,
+               'win_rate': (round(t['wins'] * 100.0 / t['valid'], 4)
+                            if t['valid'] else None),
+               'avg_r': (round(t['r_sum'] * 100.0 / t['valid'], 4)
+                         if t['valid'] else None),
+               'amt': round(t['amt'], 2)}
         stock_count = conn.execute(
             'SELECT COUNT(DISTINCT code) FROM stocks '
             'WHERE trade_date >= ? AND trade_date <= ?',
@@ -447,8 +436,8 @@ def _overview(days):
     return {'days': days, 'window_start': cutoff, 'window_end': latest,
             'stock_count': stock_count, 'stock_days': stock_days,
             'seat_records': seat_records,
-            'buy': res['buy'], 'sell': res['sell'], 'pending': pending_days,
-            'buy_blocked': res['buy']['blocked']}
+            'buy': buy, 'pending': pending_days,
+            'buy_blocked': buy['blocked']}
 
 
 def api_overview(params):

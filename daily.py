@@ -7,8 +7,8 @@
 表2 累计榜：全历史统计，口径与 report.py 相同。
 
 用法:
-  python3 daily.py                                # 默认买入榜、近30天有效样本>=20、前30
-  python3 daily.py --side sell --min-count 3 --top 20
+  python3 daily.py                                # 默认近30天有效样本>=20、前30
+  python3 daily.py --min-count 3 --top 20
 
 fetch.py 每日抓取入库成功后会自动调用 generate() 生成快照（失败仅警告）。
 """
@@ -55,10 +55,11 @@ def render_matrix(rows):
     return lines
 
 
-def generate(side='buy', min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
+def generate(min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
     """生成快照文件，返回 (路径, 全文)。库中无席位数据时抛 RuntimeError。
 
-    anchor: 快照基准交易日，默认取库内最新交易日。表1 各窗口以 anchor 往前推
+    只统计买入侧（buy_amt>0 的记录）。anchor: 快照基准交易日，默认取库内
+    最新交易日。表1 各窗口以 anchor 往前推
     30/90/180/365 个自然日为下界，行筛选与排序均基于近30天窗口；表2 为
     anchor 及之前的全历史累计榜。"""
     conn = connect()
@@ -75,7 +76,7 @@ def generate(side='buy', min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
             'SELECT MIN(trade_date) FROM seats WHERE trade_date <= ?',
             (anchor,)).fetchone()[0] or anchor
         # 各窗口 + 全历史一次扫描算完：cutoffs[0]=近30天 用于入选排序，None=累计
-        stats = build_stats_multi(conn, side, cutoffs + [None], end=anchor)
+        stats = build_stats_multi(conn, cutoffs + [None], end=anchor)
     finally:
         conn.close()
 
@@ -88,27 +89,23 @@ def generate(side='buy', min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
                    + [agg_all.get(a['code'])]
                    for a in seats]
 
-    side_name = '买入' if side == 'buy' else '卖出'
-    win_cond = ('跟风收益 > 0（T+1开盘买入、T+2收盘卖出）' if side == 'buy'
-                else '跟风收益 < 0（卖出后下跌即卖对）')
-    # 一字（T+1开盘≈涨停，买不到）仅 buy 侧剔除计数，sell 侧不受影响
-    blk = side == 'buy'
-    blk_recent = ('，开盘≈涨停(买不到) %d（T+1开盘即≈涨停，跟风买不到，未计入买入胜率）'
-                  % blocked_recent) if blk else ''
-    blk_all = ('，开盘≈涨停(买不到) %d' % blocked_all) if blk else ''
+    win_cond = '跟风收益 > 0（T+1开盘买入、T+2收盘卖出）'
+    # 一字（T+1开盘≈涨停，买不到）剔除计数，不计入胜率
+    blk_recent = '，开盘≈涨停(买不到) %d（T+1开盘即≈涨停，跟风买不到，未计入买入胜率）' % blocked_recent
+    blk_all = '，开盘≈涨停(买不到) %d' % blocked_all
     gen_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
     lines = []
-    lines.append('龙虎榜席位快照 %s（%s榜）' % (anchor, side_name))
-    lines.append('生成时间: %s ｜ 锚点日: %s ｜ side: %s ｜ 筛选: 近30天窗口有效样本>=%d、前 %d 名'
-                 % (gen_time, anchor, side, min_count, top))
+    lines.append('龙虎榜席位快照 %s（买入榜）' % anchor)
+    lines.append('生成时间: %s ｜ 锚点日: %s ｜ 筛选: 近30天窗口有效样本>=%d、前 %d 名'
+                 % (gen_time, anchor, min_count, top))
     lines.append('')
     lines.append('====== 表1 多窗口胜率矩阵（按近30天胜率降序）======')
     lines.append('窗口下界: ' + ' ｜ '.join(
         '%s %s' % (label, c) for (_n, label), c in zip(WINDOWS, cutoffs))
         + ' ｜ 累计 %s（全历史）' % first_all)
-    lines.append('近30天窗口: %s榜记录 %d 条，pending %d%s；有效样本>=%d 的席位 %d 个，显示前 %d'
-                 % (side_name, total_recent, pending_recent, blk_recent,
+    lines.append('近30天窗口: 买入榜记录 %d 条，pending %d%s；有效样本>=%d 的席位 %d 个，显示前 %d'
+                 % (total_recent, pending_recent, blk_recent,
                     min_count, n_qualified(agg_recent, min_count), top))
     if matrix_rows:
         lines.extend(render_matrix(matrix_rows))
@@ -118,15 +115,13 @@ def generate(side='buy', min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
                  % (win_cond, MIN_CELL))
     lines.append('')
     lines.append('====== 表2 累计榜（%s ~ %s）======' % (first_all, anchor))
-    lines.append('%s榜记录 %d 条，pending %d%s；有效样本>=%d 的席位 %d 个'
-                 % (side_name, total_all, pending_all, blk_all, min_count,
+    lines.append('买入榜记录 %d 条，pending %d%s；有效样本>=%d 的席位 %d 个'
+                 % (total_all, pending_all, blk_all, min_count,
                     n_qualified(agg_all, min_count)))
-    lines.extend(render_rows(rank_rows(agg_all, min_count, top), side))
+    lines.extend(render_rows(rank_rows(agg_all, min_count, top)))
     lines.append('')
-    lines.append('胜率口径：%s = 跟风收益 %s 0 的记录占比（胜 = 跟风收益>0，即 T+1 开盘买入、T+2 收盘卖出，基于 prices 日K前复权）；'
-                 'pending（K线不足2根：停牌/新上市/价格未回填）不计入%s'
-                 % (side_name + '胜率', '>' if side == 'buy' else '<',
-                    '；开盘≈涨停（一字）记录买入侧不计入' if blk else ''))
+    lines.append('胜率口径：买入胜率 = 跟风收益 > 0 的记录占比（胜 = 跟风收益>0，即 T+1 开盘买入、T+2 收盘卖出，基于 prices 日K前复权）；'
+                 'pending（K线不足2根：停牌/新上市/价格未回填）不计入；开盘≈涨停（一字）记录不计入')
     text = '\n'.join(lines) + '\n'
 
     if not os.path.isdir(out_dir):
@@ -140,14 +135,12 @@ def generate(side='buy', min_count=20, top=30, anchor=None, out_dir=REPORT_DIR):
 def main():
     ap = argparse.ArgumentParser(
         description='生成当日席位快照 reports/<最新交易日>.txt（多窗口胜率矩阵 + 累计榜）')
-    ap.add_argument('--side', choices=['buy', 'sell'], default='buy',
-                    help='buy=买入榜(买额>0)，sell=卖出榜(卖额>0)，默认 buy')
     ap.add_argument('--min-count', type=min_count_type, default=20,
                     help='近30天窗口最小有效样本数，默认 20')
     ap.add_argument('--top', type=int, default=30, help='每榜显示前 N 名，默认 30')
     args = ap.parse_args()
 
-    path, _text = generate(side=args.side, min_count=args.min_count, top=args.top)
+    path, _text = generate(min_count=args.min_count, top=args.top)
     print('已生成快照: %s' % path)
 
 
