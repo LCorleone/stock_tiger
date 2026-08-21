@@ -79,3 +79,14 @@ python3 webapp.py        # http://127.0.0.1:8787/
 - 席位详情页：摘要 + 累计/近20笔滚动胜率双折线（手写 SVG）+ 逐笔明细
 - 零外部依赖（无 CDN，代理环境可用），统计复用 report.py，数字与命令行一致
 - 首次请求约 7s（价格全表扫描），60s 内有内存缓存
+
+## 多机同步
+
+代码走 git；数据库 gzip 后约 35MB（原始 150MB+ 超 GitHub 单文件 100MB 限制），走 Releases：
+
+```
+./sync.sh push    # 本机：提交代码+快照，打包上传当日数据库
+./sync.sh pull    # 其他机器：拉代码 + 下载数据库并解压
+```
+
+新机器首次使用：`git clone https://github.com/LCorleone/stock_tiger.git && cd stock_tiger && ./sync.sh pull`（需已登录 gh：`gh auth login`）。依赖：python3 + requests + sqlite3。
