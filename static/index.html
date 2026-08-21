@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>龙虎榜席位追踪</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2129; --border:#30363d;
+  --text:#e6edf3; --muted:#8b949e; --green:#3fb950; --red:#f85149;
+  --blue:#58a6ff; --amber:#d29922;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font:14px/1.5 -apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+a{color:var(--blue);text-decoration:none}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;
+  padding:12px 24px;border-bottom:1px solid var(--border);background:var(--panel);}
+.brand h1{font-size:17px;margin:0;font-weight:600}
+.brand .sub{color:var(--muted);font-size:12px}
+nav{display:flex;gap:6px}
+.tab{padding:6px 16px;border-radius:6px;color:var(--muted);font-size:13px}
+.tab:hover{color:var(--text);background:var(--panel2)}
+.tab.on{color:var(--text);background:var(--panel2);border:1px solid var(--border)}
+main{padding:0 24px 40px;max-width:1400px;margin:0 auto}
+.cards{display:grid;grid-template-columns:repeat(6,minmax(140px,1fr));gap:12px;
+  padding:16px 0 4px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;
+  padding:12px 14px;min-width:0}
+.card .num{font-size:21px;font-weight:600;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.card .lbl{color:var(--muted);font-size:12px;margin-top:2px}
+.card .sub{color:var(--muted);font-size:11px;margin-top:2px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.good{color:var(--green)} .bad{color:var(--red)} .muted{color:var(--muted)}
+.controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:16px 0 10px}
+.seg{display:flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.seg button{background:transparent;border:0;color:var(--muted);padding:6px 16px;
+  cursor:pointer;font-size:13px}
+.seg button.on{background:var(--panel2);color:var(--text);font-weight:600}
+label.inline{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
+input[type=number],input[type=search]{background:var(--panel);border:1px solid var(--border);
+  border-radius:6px;color:var(--text);padding:6px 10px;font-size:13px;outline:none}
+input[type=number]{width:76px}
+input[type=search]{width:230px}
+input:focus{border-color:var(--blue)}
+.tableWrap{border:1px solid var(--border);border-radius:8px;overflow:auto;
+  max-height:calc(100vh - 210px);background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:7px 12px;border-bottom:1px solid var(--border);text-align:right;
+  white-space:nowrap}
+th.l,td.l{text-align:left}
+thead th{position:sticky;top:0;background:var(--panel2);z-index:1;
+  user-select:none;font-weight:600}
+thead th.sortable{cursor:pointer}
+thead th.sortable:hover{color:var(--blue)}
+thead th .arrow{color:var(--blue);font-size:11px}
+tbody tr.rowlink{cursor:pointer}
+tbody tr.rowlink:hover{background:#20262e}
+tbody tr:last-child td{border-bottom:0}
+.rate{font-weight:600}
+.sample{color:var(--muted);font-size:11px}
+.foot{color:var(--muted);font-size:12px;margin-top:10px;line-height:1.7}
+button.ghost{background:transparent;border:1px solid var(--border);border-radius:6px;
+  color:var(--muted);padding:6px 14px;cursor:pointer;font-size:13px;margin:16px 0 10px}
+button.ghost:hover{color:var(--text);border-color:var(--muted)}
+h2{font-size:16px;margin:6px 0 12px;font-weight:600}
+.badge{display:inline-block;font-size:11px;color:var(--muted);border:1px solid var(--border);
+  border-radius:4px;padding:1px 8px;margin-left:10px;vertical-align:2px}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;
+  padding:14px 16px;margin:16px 0}
+.panelHead{display:flex;justify-content:space-between;align-items:baseline;
+  flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.panelHead b{font-size:14px}
+.legend{display:flex;gap:16px;align-items:center;color:var(--muted);font-size:12px}
+.legend .sw{display:inline-block;width:18px;height:3px;border-radius:2px;
+  vertical-align:middle;margin-right:5px}
+#chart svg text{fill:var(--muted);font-size:11px}
+.empty{color:var(--muted);padding:30px;text-align:center}
+#toast{position:fixed;top:14px;right:14px;z-index:99;display:flex;
+  flex-direction:column;gap:8px}
+.toast{background:#3d1d20;border:1px solid var(--red);color:#ffb3ad;
+  padding:10px 14px;border-radius:8px;font-size:13px;max-width:380px;
+  box-shadow:0 4px 18px rgba(0,0,0,.5);word-break:break-all}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>A股龙虎榜席位追踪</h1>
+    <span class="sub" id="dbInfo">SQLite · lhb.db</span>
+  </div>
+  <nav>
+    <a href="#/matrix" id="tabMatrix" class="tab">胜率矩阵</a>
+    <a href="#/seat" id="tabSeat" class="tab">席位详情</a>
+  </nav>
+</header>
+<main>
+  <section id="overviewCards" class="cards"></section>
+
+  <section id="viewMatrix">
+    <div class="controls">
+      <div class="seg" id="sideSeg">
+        <button data-side="buy" class="on">买入榜</button>
+        <button data-side="sell">卖出榜</button>
+      </div>
+      <label class="inline">最小有效样本
+        <input id="minCount" type="number" min="1" step="1" value="20">
+      </label>
+      <input id="searchBox" type="search" placeholder="搜索席位名…">
+      <span id="matrixMeta" class="muted" style="font-size:12px"></span>
+    </div>
+    <div class="tableWrap">
+      <table id="matrixTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="matrixFoot" class="foot"></div>
+  </section>
+
+  <section id="viewSeat" hidden>
+    <button id="backBtn" class="ghost" type="button">← 返回矩阵</button>
+    <h2 id="seatTitle"></h2>
+    <div id="seatSummary" class="cards" style="padding-top:0"></div>
+    <div class="panel">
+      <div class="panelHead">
+        <b>胜率走势</b><span class="muted" id="chartRange" style="font-size:12px"></span>
+        <span class="legend">
+          <span><i class="sw" style="background:#58a6ff"></i>累计胜率</span>
+          <span><i class="sw" style="background:#d29922"></i>近20笔滚动胜率</span>
+          <span>50% 参考线（虚线）</span>
+        </span>
+      </div>
+      <div id="chart"></div>
+    </div>
+    <div class="tableWrap" style="max-height:60vh">
+      <table id="tradesTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="seatFoot" class="foot"></div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+'use strict';
+(function(){
+  function $(s){ return document.querySelector(s); }
+  var WIN_COLS = [['w30','近30天'],['w90','近90天'],['w180','近半年'],
+                  ['w365','近1年'],['all','累计']];
+  var MIN_CELL = 3;   // 样本<3 显示 ·，同 daily.py MIN_CELL
+  var state = {side:'buy', minCount:20, search:'', sortKey:null, sortDir:-1,
+               matrix:null, seat:null, lastSeat:null, overview:null};
+
+  // ---------- 基础工具 ----------
+  function toast(msg){
+    var d = document.createElement('div');
+    d.className = 'toast';
+    d.textContent = msg;
+    $('#toast').appendChild(d);
+    setTimeout(function(){ d.remove(); }, 5000);
+  }
+  function fetchJSON(url){
+    return fetch(url).then(function(r){
+      return r.json().catch(function(){ return null; }).then(function(j){
+        if(!r.ok || (j && j.error)){
+          throw new Error((j && j.error) || ('HTTP ' + r.status));
+        }
+        return j;
+      });
+    });
+  }
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+  function fmtPct(v, d){
+    if(v == null) return '—';
+    d = (d == null) ? 1 : d;
+    return v.toFixed(d) + '%';
+  }
+  function fmtR(v){
+    if(v == null) return '—';
+    return (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+  }
+  function fmtAmt(v){
+    if(v == null) return '—';
+    var a = Math.abs(v);
+    if(a >= 1e8) return (v/1e8).toFixed(2) + '亿';
+    if(a >= 1e4) return (v/1e4).toFixed(0) + '万';
+    return v.toFixed(0);
+  }
+  function rateCls(v){
+    if(v == null) return '';
+    return v >= 70 ? 'good' : (v <= 40 ? 'bad' : '');
+  }
+  function cardHtml(c){
+    return '<div class="card"><div class="num ' + (c.cls||'') + '">' + c.num +
+           '</div><div class="lbl">' + c.lbl + '</div>' +
+           (c.sub ? '<div class="sub">' + c.sub + '</div>' : '') + '</div>';
+  }
+
+  // ---------- 概览 ----------
+  function loadOverview(){
+    fetchJSON('/api/overview?days=30').then(function(o){
+      state.overview = o;
+      renderOverview();
+    }).catch(function(e){ toast('概览加载失败：' + e.message); });
+  }
+  function renderOverview(){
+    var o = state.overview;
+    if(!o) return;
+    $('#dbInfo').textContent = '数据截至 ' + o.window_end +
+      ' ｜ 概览窗口 ' + o.window_start + ' ~ ' + o.window_end;
+    var cards = [
+      {num:String(o.stock_count), lbl:'近30天上榜股票',
+       sub:o.stock_days + ' 股·日 ／ ' + o.seat_records + ' 条席位记录'},
+      {num:fmtPct(o.buy.win_rate), lbl:'买入榜整体胜率',
+       sub:'有效 ' + o.buy.valid + ' ／ pending ' + o.buy.pending +
+           ' ／ 一字 ' + (o.buy.blocked || 0)},
+      {num:fmtR(o.buy.avg_r), lbl:'买入榜平均跟风收益',
+       sub:'T+1开盘买入、T+2收盘卖出',
+       cls:o.buy.avg_r > 0 ? 'good' : (o.buy.avg_r < 0 ? 'bad' : '')},
+      {num:fmtPct(o.sell.win_rate), lbl:'卖出榜整体胜率',
+       sub:'有效 ' + o.sell.valid + ' ／ pending ' + o.sell.pending},
+      {num:String(o.pending), lbl:'Pending（整体市场温度）',
+       sub:'近30天上榜 股·日 中K线不足2根'},
+      {num:String(o.buy.blocked != null ? o.buy.blocked : o.buy_blocked),
+       lbl:'开盘涨停买不到',
+       sub:'近30天买入侧 一字/T+1开盘≈涨停，不计胜率'}
+    ];
+    $('#overviewCards').innerHTML = cards.map(cardHtml).join('');
+  }
+
+  // ---------- 矩阵页 ----------
+  function loadMatrix(){
+    var url = '/api/matrix?side=' + state.side +
+              '&min_count=' + state.minCount + '&top=100';
+    $('#matrixMeta').textContent = '加载中…';
+    fetchJSON(url).then(function(d){
+      state.matrix = d;
+      renderMatrix();
+    }).catch(function(e){
+      state.matrix = null;
+      $('#matrixMeta').textContent = '';
+      $('#matrixTable').querySelector('tbody').innerHTML = '';
+      toast('矩阵加载失败：' + e.message);
+    });
+  }
+  function sortVal(row, key){
+    if(key === 'amt') return row.amt || 0;
+    var c = row[key];
+    if(!c || c.win_rate == null) return -1;
+    return c.win_rate;
+  }
+  function sortedRows(){
+    var rows = (state.matrix && state.matrix.rows) || [];
+    rows = rows.slice();
+    var key = state.sortKey, dir = state.sortDir;
+    if(!key) return rows;
+    rows.sort(function(a, b){
+      if(key === 'name'){
+        return String(a.dept_name).localeCompare(String(b.dept_name), 'zh') * dir;
+      }
+      var va = sortVal(a, key), vb = sortVal(b, key);
+      if(va === vb && key !== 'amt'){   // 胜率并列按有效样本
+        va = (a[key] && a[key].valid) || 0;
+        vb = (b[key] && b[key].valid) || 0;
+      }
+      return (va - vb) * dir;
+    });
+    return rows;
+  }
+  function renderMatrixHead(){
+    var d = state.matrix;
+    var th = function(key, label, cls, sortable){
+      var on = (state.sortKey === key);
+      var arrow = on ? ' <span class="arrow">' + (state.sortDir === 1 ? '↑' : '↓') + '</span>' : '';
+      var attr = sortable ? ' class="sortable ' + (cls||'') + '" data-key="' + key + '"' :
+                 ' class="' + (cls||'') + '"';
+      return '<th' + attr + ' style="text-align:' + (cls==='l'?'left':'right') + '">' +
+             label + arrow + '</th>';
+    };
+    var html = '<tr>' + th('', '#', 'l', false) +
+               th('name', '营业部/席位', 'l', true);
+    WIN_COLS.forEach(function(w){
+      html += th(w[0], d ? d.windows[w[0]].label : w[1], '', true);
+    });
+    html += th('amt', '累计金额', '', true) + '</tr>';
+    $('#matrixTable').querySelector('thead').innerHTML = html;
+    $('#matrixTable').querySelectorAll('th.sortable').forEach(function(el){
+      el.addEventListener('click', function(){
+        var key = el.getAttribute('data-key');
+        if(state.sortKey === key){
+          state.sortDir = -state.sortDir;
+        }else{
+          state.sortKey = key;
+          state.sortDir = (key === 'name') ? 1 : -1;
+        }
+        renderMatrix();
+      });
+    });
+  }
+  function winCellHtml(c){
+    if(!c || c.valid < MIN_CELL) return '<td>·</td>';
+    return '<td><span class="rate ' + rateCls(c.win_rate) + '">' +
+           fmtPct(c.win_rate) + '</span> <span class="sample">(' + c.valid +
+           ')</span></td>';
+  }
+  function renderMatrix(){
+    var d = state.matrix;
+    if(!d) return;
+    renderMatrixHead();
+    var kw = state.search.trim().toLowerCase();
+    var rows = sortedRows().filter(function(r){
+      return !kw || String(r.dept_name).toLowerCase().indexOf(kw) >= 0;
+    });
+    var out = [];
+    rows.forEach(function(r, i){
+      var tds = ['<td class="muted">' + (i+1) + '</td>',
+                 '<td class="l">' + esc(r.dept_name) + '</td>'];
+      WIN_COLS.forEach(function(w){ tds.push(winCellHtml(r[w[0]])); });
+      tds.push('<td>' + fmtAmt(r.amt) + '</td>');
+      out.push('<tr class="rowlink" data-code="' + esc(r.dept_code) + '">' +
+               tds.join('') + '</tr>');
+    });
+    if(!rows.length) out.push('<tr><td colspan="8" class="empty">无匹配席位</td></tr>');
+    var tbody = $('#matrixTable').querySelector('tbody');
+    tbody.innerHTML = out.join('');
+    tbody.querySelectorAll('tr.rowlink').forEach(function(tr){
+      tr.addEventListener('click', function(){
+        location.hash = '#/seat/' + encodeURIComponent(tr.getAttribute('data-code')) +
+                        '?side=' + state.side;
+      });
+    });
+    $('#matrixMeta').textContent = '锚点 ' + d.anchor + ' ｜ 有效样本≥' +
+      d.min_count + ' 的席位 ' + d.qualified + ' 个 ｜ 显示前 ' + d.rows.length;
+    $('#matrixFoot').innerHTML =
+      '窗口下界：' + WIN_COLS.map(function(w){
+        return d.windows[w[0]].label + ' ' + d.windows[w[0]].cutoff;
+      }).join(' ｜ ') + ' ｜ 累计 ' + d.first_date + ' ~ ' + d.anchor + '（全历史）<br>' +
+      'pending（K线不足2根，不计胜率）：近30天 ' + d.pending.w30 +
+      ' ／ 累计 ' + d.pending.all + ' 条' +
+      (d.side === 'buy' ?
+        ' ｜ 一字（T+1开盘≈涨停，买不到，不计胜率）：近30天 ' + d.blocked.w30 +
+        ' ／ 累计 ' + d.blocked.all + ' 条' : '') + ' ｜ ' +
+      '胜 = 跟风收益 ' + (d.side === 'buy' ? '&gt;' : '&lt;') +
+      ' 0（T+1开盘买入、T+2收盘卖出，基于 prices 日K前复权）';
+  }
+
+  // ---------- 席位详情页 ----------
+  function loadSeat(code, side){
+    $('#seatTitle').innerHTML = '加载中…';
+    fetchJSON('/api/seat?dept_code=' + encodeURIComponent(code) + '&side=' + side)
+      .then(function(d){
+        state.seat = d;
+        state.lastSeat = {code:code, side:side};
+        renderSeat();
+      }).catch(function(e){
+        state.seat = null;
+        $('#seatTitle').innerHTML = '席位详情';
+        $('#seatSummary').innerHTML = '';
+        $('#chart').innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+        $('#tradesTable').querySelector('tbody').innerHTML = '';
+        toast('席位详情加载失败：' + e.message);
+      });
+  }
+  function renderSeat(){
+    var d = state.seat;
+    if(!d) return;
+    $('#seatTitle').innerHTML = esc(d.dept_name) +
+      '<span class="badge">' + (d.side === 'buy' ? '买入榜' : '卖出榜') + '</span>' +
+      '<span class="badge">' + esc(d.dept_code) + '</span>';
+    var s = d.summary;
+    var rollTxt = s.roll20.win_rate != null ? fmtPct(s.roll20.win_rate) :
+                  (s.roll20.n ? (s.roll20.wins + '/' + s.roll20.n) : '—');
+    var rollSub = s.roll20.win_rate != null ?
+                  (s.roll20.wins + '/' + s.roll20.n) : '窗口未满 20 笔';
+    var cards = [
+      {num:fmtPct(s.win_rate), lbl:'累计胜率', cls:rateCls(s.win_rate),
+       sub:s.wins + ' 胜 ／ ' + s.valid + ' 有效'},
+      {num:String(s.count), lbl:'总笔数',
+       sub:'pending ' + s.pending + '（不计胜率）' +
+           (d.side === 'buy' ? ' ／ 一字 ' + (s.blocked || 0) : '')},
+      {num:fmtR(s.avg_r), lbl:'平均跟风收益',
+       cls:s.avg_r > 0 ? 'good' : (s.avg_r < 0 ? 'bad' : ''),
+       sub:'T+1开盘买入、T+2收盘卖出'},
+      {num:rollTxt, lbl:'近20笔滚动胜率', sub:rollSub},
+      {num:fmtAmt(s.amt), lbl:(d.side === 'buy' ? '累计买入' : '累计卖出') + '金额',
+       sub:d.range.first + ' ~ ' + d.range.last}
+    ];
+    $('#seatSummary').innerHTML = cards.map(cardHtml).join('');
+    renderChart();
+    renderTrades();
+    $('#seatFoot').textContent = '口径同 trend.py --seat：胜 = 跟风收益 ' +
+      (d.side === 'buy' ? '>' : '<') + ' 0；pending 行（K线不足2根）沿用此前累计值，' +
+      '图表中滚动线未满 20 笔有效记录时不绘制' +
+      (d.side === 'buy' ? '；一字 = T+1开盘≈涨停（买不到），不计入胜率，跟风%仅供参考' : '') + '.';
+  }
+  function renderChart(){
+    var d = state.seat, trades = d.trades;
+    var box = $('#chart');
+    $('#chartRange').textContent = d.range.first + ' ~ ' + d.range.last +
+      ' ｜ 共 ' + trades.length + ' 笔（横轴 = 逐笔序号，按日期升序）';
+    if(trades.length < 2){
+      box.innerHTML = '<div class="empty">笔数不足，无法绘图</div>';
+      return;
+    }
+    var cum = d.series.cum_win_rate, roll = d.series.roll20_win_rate;
+    var n = trades.length;
+    var W = 960, H = 340, L = 50, R = 20, T = 26, B = 42;
+    function X(i){ return L + i * (W - L - R) / (n - 1); }
+    function Y(v){ return T + (100 - v) * (H - T - B) / 100; }
+    function path(vals){
+      var s = '', pen = false;
+      for(var i = 0; i < n; i++){
+        var v = vals[i];
+        if(v == null){ pen = false; continue; }
+        s += (pen ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1) + ' ';
+        pen = true;
+      }
+      return s.trim();
+    }
+    var g = '';
+    [0, 25, 50, 75, 100].forEach(function(v){
+      var y = Y(v).toFixed(1);
+      g += '<line x1="' + L + '" y1="' + y + '" x2="' + (W - R) + '" y2="' + y +
+           '" stroke="' + (v === 50 ? '#4a5361' : '#21262d') + '" stroke-width="1"' +
+           (v === 50 ? ' stroke-dasharray="5 4"' : '') + '/>';
+      g += '<text x="' + (L - 8) + '" y="' + (+y + 3.5) + '" text-anchor="end">' +
+           v + '%</text>';
+    });
+    var step = Math.max(1, Math.round((n - 1) / 5));
+    for(var i = 0; i < n; i += step){
+      var x = X(i).toFixed(1);
+      g += '<line x1="' + x + '" y1="' + (H - B) + '" x2="' + x + '" y2="' +
+           (H - B + 4) + '" stroke="#30363d"/>';
+      g += '<text x="' + x + '" y="' + (H - B + 17) + '" text-anchor="middle">' +
+           trades[i].trade_date + '</text>';
+    }
+    g += '<line x1="' + L + '" y1="' + (H - B) + '" x2="' + (W - R) + '" y2="' +
+         (H - B) + '" stroke="#30363d"/>';
+    var cumD = path(cum), rollD = path(roll);
+    if(cumD)  g += '<path d="' + cumD + '" fill="none" stroke="#58a6ff" stroke-width="2"/>';
+    if(rollD) g += '<path d="' + rollD + '" fill="none" stroke="#d29922" stroke-width="1.6"/>';
+    box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H +
+      '" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;display:block">' +
+      '<text x="' + (L + 2) + '" y="' + (T - 9) + '">胜率%（0 – 100）</text>' + g + '</svg>';
+  }
+  function renderTrades(){
+    var d = state.seat, side = d.side;
+    var thead = '<tr><th class="l">#</th><th class="l">日期</th>' +
+      '<th class="l">代码</th><th class="l">股票名</th><th>' +
+      (side === 'buy' ? '买入额' : '卖出额') + '</th><th>跟风%</th><th>胜负</th></tr>';
+    $('#tradesTable').querySelector('thead').innerHTML = thead;
+    var out = [];
+    d.trades.forEach(function(t, i){
+      var isBlk = !!t.blocked;
+      var cls = (isBlk || t.win == null) ? 'muted' : (t.win ? 'good' : 'bad');
+      var rTxt = t.r == null ? '—' : fmtR(t.r);
+      var mark = isBlk ? '一字' : (t.win == null ? '—' : (t.win ? '胜' : '负'));
+      var amt = side === 'buy' ? t.buy_amt : t.sell_amt;
+      out.push('<tr><td class="muted">' + (i+1) + '</td><td class="l">' +
+        t.trade_date + '</td><td class="l">' + esc(t.code) + '</td><td class="l">' +
+        esc(t.name) + '</td><td>' + fmtAmt(amt) + '</td><td class="' + cls + '">' +
+        rTxt + '</td><td class="' + cls + '">' + mark + '</td></tr>');
+    });
+    if(!out.length) out.push('<tr><td colspan="7" class="empty">该席位在此榜上无记录</td></tr>');
+    $('#tradesTable').querySelector('tbody').innerHTML = out.join('');
+  }
+
+  // ---------- 路由 ----------
+  function setTabs(which){
+    $('#tabMatrix').classList.toggle('on', which === 'matrix');
+    $('#tabSeat').classList.toggle('on', which === 'seat');
+  }
+  function route(){
+    var h = location.hash || '#/matrix';
+    var m = h.match(/^#\/seat\/([^?]+)(?:\?(.*))?$/);
+    if(m){
+      var q = new URLSearchParams(m[2] || '');
+      var side = q.get('side') === 'sell' ? 'sell' : 'buy';
+      var code = decodeURIComponent(m[1]);
+      $('#viewMatrix').hidden = true;
+      $('#viewSeat').hidden = false;
+      setTabs('seat');
+      if(!state.seat || state.seat.dept_code !== code || state.seat.side !== side){
+        loadSeat(code, side);
+      }
+    }else{
+      $('#viewMatrix').hidden = false;
+      $('#viewSeat').hidden = true;
+      setTabs('matrix');
+      state.seat = null;
+      if(!state.matrix) loadMatrix();
+    }
+  }
+
+  // ---------- 事件绑定 ----------
+  $('#sideSeg').querySelectorAll('button').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var side = btn.getAttribute('data-side');
+      if(side === state.side) return;
+      state.side = side;
+      $('#sideSeg').querySelectorAll('button').forEach(function(b){
+        b.classList.toggle('on', b === btn);
+      });
+      loadMatrix();
+    });
+  });
+  $('#minCount').addEventListener('change', function(){
+    var v = parseInt(this.value, 10);
+    if(isNaN(v) || v < 1) v = 5;
+    this.value = v;
+    state.minCount = v;
+    loadMatrix();
+  });
+  $('#searchBox').addEventListener('input', function(){
+    state.search = this.value;
+    if(state.matrix) renderMatrix();
+  });
+  $('#backBtn').addEventListener('click', function(){ location.hash = '#/matrix'; });
+  $('#tabSeat').addEventListener('click', function(e){
+    e.preventDefault();   // href=#/seat 不带 code，改为手动导航或提示
+    if(state.lastSeat){
+      location.hash = '#/seat/' + encodeURIComponent(state.lastSeat.code) +
+                       '?side=' + state.lastSeat.side;
+    }else{
+      toast('请先从胜率矩阵中点击某个席位行');
+    }
+  });
+
+  window.addEventListener('hashchange', route);
+  loadOverview();
+  if(!location.hash){
+    location.replace('#/matrix');   // 触发 hashchange → route()
+  }else{
+    route();
+  }
+})();
+</script>
+</body>
+</html>
