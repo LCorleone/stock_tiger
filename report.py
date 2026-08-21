@@ -2,7 +2,7 @@
 """营业部（席位）胜率统计。
 
 用法:
-  python3 report.py                          # 默认买入榜、有效样本>=5、前30
+  python3 report.py                          # 默认买入榜、有效样本>=20、前30
   python3 report.py --side sell --min-count 3 --days 30 --top 20
 
 统计与渲染拆分为可 import 的函数（daily.py / trend.py 复用）：
@@ -69,9 +69,16 @@ def get_d1_map(conn):
 #   注：任务原文与 eps 分子 1.2 按字面是元，会使 cp<12.4元 的股全部 blocked
 #   （主板 ~49%），与其自身验收例（+5% 主板股 blocked=0）矛盾，故按
 #   「1 分钱舍入」语义取 1.2 分钱 = 0.012 元；若需字面口径改回 1.2 即可。
+# r 防数据缺口：内层 d1 = T 后第 1 根K的日期；d1 距 T 超过 15 个日历日则 r
+# 置 NULL（同 pending 不计入胜率）。短停牌（两周内）复牌那根K仍是"能买到
+# 的第一个开盘"，照常计算；超过 15 天则无法区分「长期停牌」与「K线源截断
+# 导致的历史缺失」——后者会把 r 算到几十天后的错误 K 上，宁缺勿错，
+# 连同长期停牌一并置 NULL。
 _RETURNS_SQL = """
 INSERT OR REPLACE INTO returns
-SELECT k.trade_date, k.code, k.c2 / k.o1 - 1.0 AS r,
+SELECT k.trade_date, k.code,
+  CASE WHEN julianday(k.d1) - julianday(k.trade_date) > 15
+       THEN NULL ELSE k.c2 / k.o1 - 1.0 END AS r,
   CASE
     WHEN k.o1 IS NULL OR k.cp IS NULL OR k.cp <= 0 THEN 0
     WHEN k.o1 / k.cp - 1.0 >= (
@@ -84,6 +91,8 @@ SELECT k.trade_date, k.code, k.c2 / k.o1 - 1.0 AS r,
     THEN 1 ELSE 0 END AS blocked
 FROM (
   SELECT s.trade_date, s.code, MAX(s.name) AS name, MAX(s.close_price) AS cp,
+    (SELECT MIN(trade_date) FROM prices
+       WHERE code = s.code AND trade_date > s.trade_date) AS d1,
     (SELECT p1.open FROM prices p1
        WHERE p1.code = s.code AND p1.trade_date = (
          SELECT MIN(trade_date) FROM prices
@@ -133,7 +142,15 @@ def rebuild_returns(conn, only_dates=None):
             conn.execute(_RETURNS_SQL)
 
 
-def get_returns(conn):
+def _returns_ready(conn):
+    """returns 物化表存在且非空（只读路径判断用，不触发建表/重建）。"""
+    if conn.execute("SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='returns'").fetchone() is None:
+        return False
+    return conn.execute('SELECT COUNT(*) FROM returns').fetchone()[0] > 0
+
+
+def get_returns(conn, allow_rebuild=True):
     """(trade_date, code) -> 跟风收益 r（小数）或 None（pending）。
 
     r = 该股 T 之后第 2 根日K收盘 / 第 1 根日K开盘 - 1，即跟风者 T+1 开盘买入、
@@ -141,11 +158,16 @@ def get_returns(conn):
     =复牌那根（近似可接受）。K线不足 2 根 → None（pending：停牌/新上市/价格未回填）。
     结果由 rebuild_returns 物化在 returns 表（纯 SQL 计算）；表为空或为无
     blocked 列的旧结构时在此自动重建后重读（首次运行自动迁移，保证向后兼容）。
+    allow_rebuild=False（webapp 只读连接用）：表为空/缺表时直接返回空映射，
+    不触发 rebuild/DROP（只读连接也写不进），调用方按空数据展示。
     blocked 记录（一字）的 r 值照常返回（供 sell 侧与展示用），buy 侧聚合
     请另行配合 get_blocked 剔除。"""
-    _ensure_returns_schema(conn)
-    if conn.execute('SELECT COUNT(*) FROM returns').fetchone()[0] == 0:
-        rebuild_returns(conn)
+    if allow_rebuild:
+        _ensure_returns_schema(conn)
+        if conn.execute('SELECT COUNT(*) FROM returns').fetchone()[0] == 0:
+            rebuild_returns(conn)
+    elif not _returns_ready(conn):
+        return {}
     returns = {}
     for td, code, r in conn.execute('SELECT trade_date, code, r FROM returns'):
         returns[(td, code)] = r
@@ -236,10 +258,24 @@ def build_stats(conn, side, cutoff=None, end=None):
     return build_stats_multi(conn, side, [cutoff], end)[cutoff]
 
 
+def min_count_type(s):
+    """argparse type：--min-count 需为 >=1 的整数（0 会让 valid=0 的席位入榜，
+    胜率除零），供 report/daily/trend 三个入口共用。"""
+    try:
+        v = int(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError('需为整数: %r' % s)
+    if v < 1:
+        raise argparse.ArgumentTypeError('最小有效样本数需 >= 1（0 会导致胜率除零）')
+    return v
+
+
 def rank_rows(agg, min_count, top):
     """按胜率降序（同胜率按有效样本降序）取前 top。"""
     rows = [a for a in agg.values() if a['valid'] >= min_count]
-    rows.sort(key=lambda a: (a['wins'] / a['valid'], a['valid']), reverse=True)
+    # valid=0 防除零（min_count=0 经函数直调时可能出现，CLI 入口已拦 >=1）
+    rows.sort(key=lambda a: (a['wins'] / a['valid'] if a['valid'] else 0,
+                             a['valid']), reverse=True)
     return rows[:top]
 
 
@@ -271,7 +307,8 @@ def main():
     ap = argparse.ArgumentParser(description='龙虎榜席位胜率统计')
     ap.add_argument('--side', choices=['buy', 'sell'], default='buy',
                     help='buy=买入榜(买额>0)，sell=卖出榜(卖额>0)，默认 buy')
-    ap.add_argument('--min-count', type=int, default=20, help='最小有效样本数，默认 20')
+    ap.add_argument('--min-count', type=min_count_type, default=20,
+                    help='最小有效样本数，默认 20')
     ap.add_argument('--days', type=int, default=0,
                     help='只看最近 N 个自然日（以库内最新交易日为锚），0=全部')
     ap.add_argument('--top', type=int, default=30, help='显示前 N 名，默认 30')

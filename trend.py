@@ -15,7 +15,7 @@ from collections import deque
 
 from common import connect, parse_date
 from report import (_pad, _w, build_stats, fmt_amt, get_blocked,
-                     get_returns, rank_rows)
+                     get_returns, min_count_type, rank_rows)
 
 SEAT_WINDOW = 20   # 单席位模式滚动窗口（笔）
 IDX_W = 17         # 矩阵列宽：序号 1 + 席位名 16（即 8 个 CJK 字符宽度）
@@ -230,7 +230,7 @@ def main():
     ap.add_argument('--top', type=int, help='按累计胜率取前 N 席位，输出滚动胜率矩阵')
     ap.add_argument('--side', choices=['buy', 'sell'], default='buy',
                     help='buy=买入榜，sell=卖出榜，默认 buy')
-    ap.add_argument('--min-count', type=int, default=10,
+    ap.add_argument('--min-count', type=min_count_type, default=10,
                     help='矩阵模式：入选席位最小有效样本数，默认 10')
     ap.add_argument('--window', type=int, default=30,
                     help='矩阵模式：滚动窗口笔数，默认 30')

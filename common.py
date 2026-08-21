@@ -37,6 +37,9 @@ _DDL = [
       buy_amt REAL, sell_amt REAL, net_amt REAL,
       PRIMARY KEY (trade_date, code, dept_code)
     )""",
+    # 席位详情按 dept_code 查询（webapp /api/seat、trend 单席位）走索引，
+    # 否则每次全表扫描 20w+ 行
+    """CREATE INDEX IF NOT EXISTS idx_seats_dept ON seats(dept_code)""",
     """CREATE TABLE IF NOT EXISTS prices (
       code TEXT, trade_date TEXT,
       open REAL, close REAL,
@@ -57,9 +60,18 @@ def apply_ddl(conn):
     conn.commit()
 
 
-def connect():
+def connect(path=None, readonly=False):
+    """打开数据库连接。readonly=True 时以 file:...?mode=ro URI 只读打开并跳过
+    建表 DDL（无法也无需写库），文件不存在时报清晰错误（webapp 等只读场景用）。"""
+    db_path = path or DB_PATH
     # timeout=30：避免与回填进程并发写库时偶发 database is locked
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    if readonly:
+        if not os.path.isfile(db_path):
+            raise FileNotFoundError(
+                '数据库文件不存在: %s（只读模式要求库已存在，请先 fetch 或 sync pull）'
+                % db_path)
+        return sqlite3.connect('file:%s?mode=ro' % db_path, timeout=30, uri=True)
+    conn = sqlite3.connect(db_path, timeout=30)
     apply_ddl(conn)
     return conn
 
@@ -86,8 +98,14 @@ def _api_get(report_name, trade_date, sort_columns, sort_types,
             js = r.json()
             if js.get('result') and js['result'].get('data'):
                 return js['result']['data']
-            if js.get('code') == 9201 or js.get('result') is None:
-                return []   # 返回数据为空：非交易日或当日数据未发布
+            # 只有「明确无数据」才当空返回：东财约定 code=9201（success=false、
+            # "返回数据为空"，非交易日/未发布即此形态），或 data 为空列表且无
+            # 错误 message；其余 result:null 属接口故障，抛异常走重试，避免漏数据
+            if js.get('code') == 9201:
+                return []
+            if (isinstance(js.get('result'), dict)
+                    and js['result'].get('data') == [] and not js.get('message')):
+                return []
             raise RuntimeError('API返回异常: %s' % js.get('message'))
         except Exception as e:
             last_err = e

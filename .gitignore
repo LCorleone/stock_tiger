@@ -2,3 +2,6 @@ __pycache__/
 *.log
 lhb.db
 lhb.db.gz
+lhb.db-journal
+lhb.db-wal
+lhb.db-shm

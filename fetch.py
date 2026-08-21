@@ -103,9 +103,12 @@ def _refresh_returns(conn, trade_date):
     失败仅一行警告，不影响抓取。"""
     try:
         import report
+        # 上界 <= trade_date：重抓历史日时只刷该日及之前 10 天窗口，
+        # 避免把之后全部日期拿去重建
         dates = [r[0] for r in conn.execute(
             'SELECT DISTINCT trade_date FROM stocks '
-            "WHERE trade_date >= date(?, '-10 day') ORDER BY 1", (trade_date,))]
+            "WHERE trade_date >= date(?, '-10 day') AND trade_date <= ? "
+            'ORDER BY 1', (trade_date, trade_date))]
         if dates:
             report.rebuild_returns(conn, only_dates=dates)
             print('跟风收益物化: 已更新近 %d 个日期' % len(dates))
@@ -120,9 +123,11 @@ def _ensure_prices_hook(conn, trade_date):
         import prices
         beg = conn.execute("SELECT date(?, '-10 day')",
                            (trade_date,)).fetchone()[0]
+        # 上界 <= trade_date：重抓历史日时避免把该日之后全部 code 拿去补 prices
         codes = [r[0] for r in conn.execute(
             "SELECT DISTINCT code FROM stocks "
-            "WHERE trade_date >= date(?, '-10 day')", (trade_date,))]
+            "WHERE trade_date >= date(?, '-10 day') AND trade_date <= ?",
+            (trade_date, trade_date))]
         if not codes:
             return
         ok, skipped, failed = prices.ensure_prices(conn, codes, beg)

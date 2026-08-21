@@ -17,7 +17,7 @@ python3 prices.py --backfill          # stocks 全部去重 code，beg=库内最
 python3 prices.py --date 2025-12-19  # 只拉该日上榜 code，beg=该日
 
 # 3. 席位胜率统计
-python3 report.py                          # 默认：买入榜、有效样本>=5、前30
+python3 report.py                          # 默认：买入榜、有效样本>=20、前30
 python3 report.py --side sell --min-count 3 --days 30 --top 20
 
 # 4. 当日快照（fetch.py 抓取成功后也会自动生成）
@@ -49,7 +49,7 @@ python3 trend.py --top 8 --side buy --min-count 10 --window 30 --freq month  # �
 
 - **stocks 表**：每日榜单股票，一股一上榜原因一行（主键 trade_date + code + change_type）。金额单位为元；`d1/d2/d5/d10` 为旧口径字段（上榜后 T+1/T+2/T+5/T+10 收盘涨跌幅 %，NULL 表示尚未到该日或停牌），保留供对照，胜率计算已不使用。
 - **seats 表**：席位（营业部）明细，主键 trade_date + code + dept_code。买入、卖出两张报表分别抓取后在内存合并：同一席位同一股因多个上榜原因重复出现时金额取 **MAX**（非求和），`net = buy - sell` 重算。
-- **prices 表**：个股日K线（东方财富 push2his，前复权），主键 code + trade_date，仅存日期/开/收。由 `prices.py` 或 fetch.py 的日K钩子维护；跟风收益全部基于该表计算。
+- **prices 表**：个股日K线（腾讯 ifzq / 东方财富 push2his 双源故障转移，均前复权；搜狐/新浪为不复权源已不默认启用），主键 code + trade_date，仅存日期/开/收。由 `prices.py` 或 fetch.py 的日K钩子维护；跟风收益全部基于该表计算。
 - 每次抓取某日 = 事务内先 DELETE 当日再 INSERT，**幂等**，可放心重跑；prices 表写入为 INSERT OR REPLACE，同样幂等。
 
 ## 胜率定义（跟风收益口径）

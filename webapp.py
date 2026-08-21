@@ -68,6 +68,11 @@ CONTENT_TYPES = {
     '.ico': 'image/x-icon',
 }
 
+# Host 头白名单：服务只绑回环地址，仅接受本机 Host（含省略端口），
+# 防 DNS 重绑定/其他页面借浏览器发跨端口请求
+_ALLOWED_HOSTS = frozenset({
+    '%s:%d' % (HOST, PORT), 'localhost:%d' % PORT, HOST, 'localhost'})
+
 
 class ApiError(Exception):
     """可预期错误（参数/数据问题），以 JSON 形式返回给前端。"""
@@ -120,14 +125,16 @@ def _returns_cached(conn):
     """get_returns 结果模块级单例：所有 endpoint 共享同一份 r_map。
 
     threading.Lock 双检：/api/overview 与 /api/matrix 并发首访只算一次；
-    TTL 与各 API 缓存同步（CACHE_TTL）。"""
+    TTL 与各 API 缓存同步（CACHE_TTL）。allow_rebuild=False：连接为只读，
+    物化表为空/缺表时直接空映射，不触发 rebuild/DROP。"""
     now = time.time()
     if _returns_state['map'] is not None and _returns_state['expires'] > now:
         return _returns_state['map']
     with _returns_lock:
         if (_returns_state['map'] is None
                 or _returns_state['expires'] <= time.time()):
-            _returns_state['map'] = report.get_returns(conn)
+            _returns_state['map'] = report.get_returns(conn,
+                                                       allow_rebuild=False)
             _returns_state['expires'] = time.time() + CACHE_TTL
         return _returns_state['map']
 
@@ -148,7 +155,7 @@ def _blocked_cached(conn):
 # ---------- 通用小工具 ----------
 
 def _open_conn():
-    conn = connect()
+    conn = connect(readonly=True)   # web 只读用库：绝不写库也不建表
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -466,6 +473,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, head_only):
         try:
+            # Host 头校验：仅允许本机回环地址（含省略端口），其余 403
+            host = (self.headers.get('Host') or '').strip().lower()
+            if host not in _ALLOWED_HOSTS:
+                raise ApiError('Host 不允许: %r' % host, 403)
             parsed = urlparse(self.path)
             if parsed.path.startswith('/api/'):
                 name = parsed.path[len('/api/'):].strip('/')
@@ -479,6 +490,9 @@ class Handler(BaseHTTPRequestHandler):
                            head_only)
             else:
                 self._static(parsed.path, head_only)
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端已断开（curl 提前中断等）：静默丢弃，不回包也不再抛
+            self.close_connection = True
         except ApiError as e:
             self._send(e.status, 'application/json; charset=utf-8',
                        json.dumps({'error': str(e)},
@@ -504,13 +518,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, ctype, body, head_only)
 
     def _send(self, code, ctype, body, head_only):
-        self.send_response(code)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-cache')
-        self.end_headers()
-        if not head_only:
-            self.wfile.write(body)
+        # 对端断开时写 socket 抛 BrokenPipe/ConnectionReset：静默忽略，
+        # 避免上层 except 再对已断开的 socket 发 500 造成二次异常
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def log_message(self, fmt, *args):
         # 默认实现在 stderr 重定向到文件时（py3.6 块缓冲）看不到日志，这里补 flush
@@ -525,6 +544,15 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # 客户端中途断开属常态：keep-alive 等下一请求时对端 RST 会在
+        # handle_one_request 的 rfile.readline 处抛 ConnectionReset（发生在
+        # _handle/_send 之外），这里静默忽略不打 traceback；其余异常仍走默认打印
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        HTTPServer.handle_error(self, request, client_address)
 
 
 def main():

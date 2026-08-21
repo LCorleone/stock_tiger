@@ -7,7 +7,7 @@
 表2 累计榜：全历史统计，口径与 report.py 相同。
 
 用法:
-  python3 daily.py                                # 默认买入榜、近30天有效样本>=5、前30
+  python3 daily.py                                # 默认买入榜、近30天有效样本>=20、前30
   python3 daily.py --side sell --min-count 3 --top 20
 
 fetch.py 每日抓取入库成功后会自动调用 generate() 生成快照（失败仅警告）。
@@ -19,8 +19,8 @@ import sqlite3
 from datetime import timedelta
 
 from common import connect, fmt_date, parse_date
-from report import (NAME_W, _pad, _w, build_stats_multi, n_qualified,
-                    rank_rows, render_rows)
+from report import (NAME_W, _pad, _w, build_stats_multi, min_count_type,
+                    n_qualified, rank_rows, render_rows)
 
 REPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
 
@@ -142,7 +142,7 @@ def main():
         description='生成当日席位快照 reports/<最新交易日>.txt（多窗口胜率矩阵 + 累计榜）')
     ap.add_argument('--side', choices=['buy', 'sell'], default='buy',
                     help='buy=买入榜(买额>0)，sell=卖出榜(卖额>0)，默认 buy')
-    ap.add_argument('--min-count', type=int, default=20,
+    ap.add_argument('--min-count', type=min_count_type, default=20,
                     help='近30天窗口最小有效样本数，默认 20')
     ap.add_argument('--top', type=int, default=30, help='每榜显示前 N 名，默认 30')
     args = ap.parse_args()
