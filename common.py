@@ -46,10 +46,12 @@ _DDL = [
       PRIMARY KEY (code, trade_date)
     )""",
     """CREATE TABLE IF NOT EXISTS returns (
-      trade_date TEXT, code TEXT, r REAL, blocked INTEGER,
+      trade_date TEXT, code TEXT, r REAL, blocked INTEGER, realized_on TEXT,
       PRIMARY KEY (trade_date, code)
     )""",   # 跟风收益物化表：r 可为 NULL（已知不足2根K，区别于尚未计算）；
-             # blocked=1 表示 T+1 开盘≈涨停（一字/秒板），buy 侧统计剔除
+             # blocked=1 表示 T+1 开盘≈涨停（一字/秒板），buy 侧统计剔除；
+             # realized_on = r 的实现日（T 后第2根K日期，r NULL 时亦 NULL），
+             # 回看统计用 realized_on<=anchor 过滤防未来数据
 ]
 
 

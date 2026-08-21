@@ -710,9 +710,15 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       }
       if(st.realized_r != null){
         var rrCls = st.realized_r > 0 ? 'bad' : (st.realized_r < 0 ? 'good' : '');
-        hint += ' <span class="sample ' + rrCls + '"' +
-          ' title="该信号日跟风已实现收益（T+1开盘买入、T+2收盘卖出）">已实现 ' +
-          fmtR(st.realized_r) + '</span>';
+        // 一字（T+1 开盘≈涨停）时实际买不到：删除线标注，着色沿用正负
+        var rrTxt = fmtR(st.realized_r);
+        var rrTitle = '该信号日跟风已实现收益（T+1开盘买入、T+2收盘卖出）';
+        if(st.realized_blocked){
+          rrTxt = '<s>' + rrTxt + '</s>';
+          rrTitle = 'T+1 一字开盘（≈涨停），实际买不到，该收益拿不到';
+        }
+        hint += ' <span class="sample ' + rrCls + '" title="' + rrTitle + '">已实现 ' +
+          rrTxt + '</span>';
       }
       out.push('<tr><td class="muted">' + esc(i+1) + '</td>' +
         '<td class="l"><a href="#/board">' + esc(st.name) + '</a>' +
@@ -750,7 +756,8 @@ h2{font-size:16px;margin:6px 0 12px;font-weight:600}
       '强联动对＝联动席位页 lift≥10 且共同次数≥8 的对，同现＝两席位当日都净买入该股<br>' +
       '⚠ 一字风险＝T 日已涨停（主板≥9.7%／创业板·科创板≥19.7%／北交所≥29%／ST≥4.7%），' +
       'T+1 大概率一字开盘买不到；期望跟风 正红（看涨）负绿（看跌）；' +
-      '回看历史（#/signals?anchor=日期）时「已实现」列示信号日跟风实际收益，可对照信号对错<br>' +
+      '回看历史（#/signals?anchor=日期）时「已实现」列示信号日跟风实际收益，可对照信号对错' +
+      '（删除线＝T+1 一字开盘，实际买不到该收益）<br>' +
       '信号＝历史统计，不构成任何投资建议';
   }
 

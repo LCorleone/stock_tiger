@@ -32,7 +32,8 @@ API:
       最新一期龙虎榜（stocks 表 MAX(trade_date)）：每只上榜股票（涨跌幅/上榜原因/
       收盘价/全榜买入合计与净买入，SUM 覆盖该股当日全部席位、不筛门槛）+ 其净买入
       席位（净买入>100万，按买入额降序，当日买入/卖出/净买入）+ 各席位全历史战绩
-      （胜率%/有效样本/胜场/平均跟风%，build_stats_multi end=anchor 截断）；
+      （胜率%/有效样本/胜场/平均跟风%，截至 anchor：seats trade_date<=anchor
+      且 r 仅计 realized_on<=anchor 的已实现记录，防未来数据）；
       股票按净买入席位口径的当日净买入合计降序。
   GET /api/pairs
       联动席位对：同 trade_date 同 code 共同净买入（>100万）的席位对（dept_code
@@ -41,17 +42,21 @@ API:
       (日期,股)数，lift = n / (freq_a*freq_b/N)（freq_x=该席位净买入上榜(日期,股)
       总数，N=全部净买入行数）；联手胜率/平均跟风% 只统计共同记录中剔一字
       （blocked）后 r 非 None 的样本；仅返回 n>=PAIR_MIN_N(8) 的对，按 lift 降序。
-      扫库与配对抽为 _pairs_core()（pairsCore 缓存），供 /api/signals 复用。
+      扫库与配对抽为 _pairs_core(end)（缓存键随 end 区分），供 /api/signals
+      以 end=anchor 复用（回看时防未来数据）。
   GET /api/signals?anchor=YYYY-MM-DD(可选)
       次日跟买信号：anchor 日（默认 stocks MAX(trade_date)，可回看历史榜单）
       每只上榜股票的综合跟买分（满分100=胜率40+状态30+期望20+联动10，样本
-      席位=当日净买入>100万）：胜率/期望按席位全历史战绩（build_stats_multi
-      end=anchor 防未来数据，有效样本>=5）按买入额加权；状态按席位近20笔
+      席位=当日净买入>100万）：胜率/期望按席位全历史战绩（截至 anchor：
+      trade_date<=anchor 且 r 仅计 realized_on<=anchor，防未来数据，
+      有效样本>=5）按买入额加权；状态按席位近20笔
       （净买入记录倒序、跳一字与pending 后前20笔）胜率加权（状态样本>=5）；
       联动=min(强联动对同现数×5,10)，强联动对=/api/pairs 中 lift>=10 且 n>=8
-      的对。附带 T日涨幅/收盘价/净买入合计、limit_up（T日涨停→T+1大概率一字
+      的对（回看时配对统计同样截至 anchor）。附带 T日涨幅/收盘价/净买入合计、
+      limit_up（T日涨停→T+1大概率一字
       买不到：主板>=9.7/创业·科创>=19.7/北交所>=29/ST>=4.7）与 realized_r
-      （anchor 日跟风已实现收益，回看历史时对照信号对错），按综合分降序。
+      （anchor 日跟风已实现收益，回看历史时对照信号对错；realized_blocked
+      为其一字标记，true 时该收益实际买不到），按综合分降序。
 """
 import json
 import os
@@ -161,21 +166,39 @@ def cached(key, fn):
 
 
 def _returns_cached(conn):
-    """get_returns 结果模块级单例：所有 endpoint 共享同一份 r_map。
+    """get_returns_with_realized 结果模块级单例：{(trade_date, code): (r, realized_on)}。
 
     threading.Lock 双检：/api/overview 与 /api/matrix 并发首访只算一次；
     TTL 与各 API 缓存同步（CACHE_TTL）。allow_rebuild=False：连接为只读，
-    物化表为空/缺表时直接空映射，不触发 rebuild/DROP。"""
+    物化表为空/缺表时直接空映射，不触发 rebuild/DROP。
+    取值路径用视图函数（不重复缓存）：_r_view 投影出纯 r 映射（全库现值
+    口径，matrix/overview/seat/pairs 等实时面板用）；_r_map_asof 取截至
+    某 anchor 的 point-in-time 映射（回看路径防未来数据用）。"""
     now = time.time()
     if _returns_state['map'] is not None and _returns_state['expires'] > now:
         return _returns_state['map']
     with _returns_lock:
         if (_returns_state['map'] is None
                 or _returns_state['expires'] <= time.time()):
-            _returns_state['map'] = report.get_returns(conn,
-                                                       allow_rebuild=False)
+            _returns_state['map'] = report.get_returns_with_realized(
+                conn, allow_rebuild=False)
             _returns_state['expires'] = time.time() + CACHE_TTL
         return _returns_state['map']
+
+
+def _r_view(rm):
+    """{(td,code): (r, realized_on)} -> {key: r} 投影（全库现值口径）。"""
+    return {k: v[0] for k, v in rm.items()}
+
+
+def _r_map_asof(rm, anchor):
+    """截至 anchor 日的 point-in-time r 映射：realized_on > anchor（含 NULL）
+    的 r 置 None（pending）——r 约 T+2 才实现，回看统计（_board/_signals）
+    只能用当时已落地的收益，防未来数据。anchor=None 不截断（等价 _r_view）。"""
+    if anchor is None:
+        return _r_view(rm)
+    return {k: (v[0] if v[1] is not None and v[1] <= anchor else None)
+            for k, v in rm.items()}
 
 
 def _blocked_cached(conn):
@@ -249,7 +272,9 @@ def _matrix(min_count, top, anchor_raw):
         first_all = conn.execute(
             'SELECT MIN(trade_date) FROM seats WHERE trade_date <= ?',
             (anchor,)).fetchone()[0] or anchor
-        r_map = _returns_cached(conn)
+        # 实时面板（matrix/overview/seat）口径不变：全库现值 r，不做
+        # realized_on 截断（anchor 仅截 seats 日期窗口，与修复前一致）
+        r_map = _r_view(_returns_cached(conn))
         b_map = _blocked_cached(conn)
         stats = report.build_stats_multi(conn, cutoffs + [None],
                                          end=anchor, r_map=r_map,
@@ -348,7 +373,7 @@ def _seat(dept_code, anchor_raw):
     try:
         _latest_date(conn)
         end = _checked_date(anchor_raw) if anchor_raw else None
-        r_map = _returns_cached(conn)
+        r_map = _r_view(_returns_cached(conn))
         b_set = _blocked_cached(conn)
         row = conn.execute(
             'SELECT dept_name FROM seats WHERE dept_code = ? LIMIT 1',
@@ -442,7 +467,7 @@ def _overview(days):
     try:
         latest = _latest_date(conn)
         cutoff = fmt_date(parse_date(latest) - timedelta(days=days))
-        r_map = _returns_cached(conn)
+        r_map = _r_view(_returns_cached(conn))
         b_map = _blocked_cached(conn)
         agg, _total, pending, blocked_n = report.build_stats_multi(
             conn, [cutoff], end=latest, r_map=r_map, blocked=b_map)[cutoff]
@@ -492,7 +517,9 @@ def _board(anchor_raw):
 
     anchor 默认取 stocks 表 MAX(trade_date)（榜单日），可显式传日期回看历史榜单。
     全历史战绩用 build_stats_multi(conn, [None], end=anchor)（买入侧、净买入
-    >100万 口径），end=anchor 保证不把榜单日之后的跟风收益算进来；conn 需带
+    >100万 口径），end=anchor 保证不把榜单日之后的席位记录算进来；且 r 取
+    _r_map_asof（realized_on<=anchor 才计入，realized_on>anchor 的置 pending），
+    保证不把榜单日之后才实现的跟风收益算进来（防未来数据）。conn 需带
     row_factory=sqlite3.Row（_open_conn 已设）。"""
     conn = _open_conn()
     try:
@@ -500,10 +527,11 @@ def _board(anchor_raw):
         if latest is None:
             raise ApiError('库中无榜单数据，请先运行 fetch.py / backfill.py', 503)
         anchor = _checked_date(anchor_raw) if anchor_raw else latest
-        r_map = _returns_cached(conn)
+        r_map = _r_map_asof(_returns_cached(conn), anchor)
         b_map = _blocked_cached(conn)
-        # 全历史战绩（end=anchor 截断，不把榜单日之后的收益算进来）：
-        # 既供席位明细展示，也供股票排序（买入席位中全历史胜率最高者）
+        # 全历史战绩（end=anchor 截断：席位记录 trade_date<=anchor，r 仅计
+        # realized_on<=anchor 的已实现记录）：既供席位明细展示，也供股票排序
+        # （买入席位中全历史胜率最高者）
         agg_all = report.build_stats_multi(conn, [None], end=anchor,
                                            r_map=r_map, blocked=b_map)[None][0]
 
@@ -581,9 +609,12 @@ def _board(anchor_raw):
                             if st['er_den'] > 0 else None)
         rows.append(st)
     # 股票排序：主指标＝席位期望跟风分（资金加权期望收益率），次指标＝席位
-    # 胜率最高者，再按当日净买入；无战绩的股票排后面
+    # 胜率最高者，再按当日净买入；无战绩的股票排后面。seat_exp_r 恰为 0.0
+    # 时 `or -999` 会误降级，故显式判 None
     rows.sort(key=lambda s: (s['seat_exp_r'] is not None,
-                             s['seat_exp_r'] or -999.0, s['seat_wr'] or 0,
+                             (s['seat_exp_r'] if s['seat_exp_r'] is not None
+                              else -999.0),
+                             s['seat_wr'] or 0,
                              s['net_buy_side']),
               reverse=True)
     return {'anchor': anchor, 'stocks': rows}
@@ -596,9 +627,13 @@ def api_board(params):
 
 # ---------- /api/pairs ----------
 
-def _pairs_core():
+def _pairs_core(end=None):
     """联动配对的中间结果（扫库一次），供 /api/pairs 渲染与 /api/signals 取
     强联动对共用，避免重复扫库。返回 (pairs, names, n_total)。
+
+    end='YYYY-MM-DD' 时全链路（样本 SQL / freq / N / 配对分组与 last_date）
+    只统计 trade_date <= end 的行（_signals 回看时传 end=anchor 防未来
+    数据）；end=None 全库（/api/pairs 现状口径不变）。缓存键随 end 区分。
 
     口径（与用户验证过的分析一致）：
     - 样本 = seats 中净买入 buy_amt-IFNULL(sell_amt,0) > NET_BUY_MIN 的行；
@@ -612,16 +647,19 @@ def _pairs_core():
     pairs 元素 {'a_code','b_code','n','lift'(round4),'wins','valid','r_sum',
     'last_date'}（不含席位名，names 单独给）。全库扫描约 0.5~0.8s，
     cached() TTL 缓存。席位名取该 dept_code 最近一次上榜的名字（SQLite
-    裸列取自 MAX(trade_date) 那行，文档化行为）。"""
+    裸列取自 MAX(trade_date) 那行，文档化行为，不随 end 截断——仅展示用）。"""
     conn = _open_conn()
     try:
         _latest_date(conn)
-        r_map = _returns_cached(conn)
+        r_map = _r_view(_returns_cached(conn))
         b_set = _blocked_cached(conn)
-        rows = conn.execute(
-            'SELECT trade_date, code, dept_code, dept_name FROM seats '
-            'WHERE buy_amt - IFNULL(sell_amt, 0) > ?',
-            (report.NET_BUY_MIN,)).fetchall()
+        q = ('SELECT trade_date, code, dept_code, dept_name FROM seats '
+             'WHERE buy_amt - IFNULL(sell_amt, 0) > ?')
+        args = [report.NET_BUY_MIN]
+        if end:
+            q += ' AND trade_date <= ?'
+            args.append(end)
+        rows = conn.execute(q, args).fetchall()
         names = {}
         # SQLite 裸列取自 MAX(trade_date) 那一行（文档化行为）：席位名取最近上榜名
         for dc, dn, _t in conn.execute(
@@ -680,9 +718,10 @@ def _pairs_core():
 
 def _pairs():
     """联动席位对：同股同日共同净买入（>100万）的席位对（dept_code 排序对
-    a<b）排行，口径见 _pairs_core；本函数只做渲染（席位名/联手胜率/均值），
-    扫库与配对经 cached(('pairsCore',)) 复用（/api/signals 共享同一份缓存）。"""
-    core, names, n_total = cached(('pairsCore',), _pairs_core)
+    a<b）排行，口径见 _pairs_core（全库 end=None）；本函数只做渲染（席位
+    名/联手胜率/均值），扫库与配对经 cached(('pairsCore','')) 复用
+    （/api/signals 的 end=anchor 版本用另一份缓存，互不影响）。"""
+    core, names, n_total = cached(('pairsCore', ''), lambda: _pairs_core())
     out = []
     for p in core:
         out.append({
@@ -732,7 +771,8 @@ def _seat_form_map(conn, dept_codes, r_map, b_map, end):
     近20笔口径：该席位全部净买入（>NET_BUY_MIN）记录按时间倒序，跳过 blocked
     （一字）与 r=None（pending）后取前 20 笔，r>0（trend.is_win）占比；状态
     样本 < SIGNAL_MIN_FORM 笔的席位不返回（不参与状态分）。end=anchor 截断
-    （回看历史时同样防未来数据，与分量1的 build_stats_multi end=anchor 一致）。
+    （回看历史时同样防未来数据，与分量1的 build_stats_multi end=anchor 一致；
+    调用方传 _r_map_asof 视图，realized_on>anchor 的 r 已置 None → pending）。
     一次扫库取齐全部待算席位，避免逐席位查询。"""
     recs = {}
     for td, code, dc in conn.execute(
@@ -767,29 +807,35 @@ def _signals(anchor_raw):
 
     总分 100 = 胜率40 + 状态30 + 期望20 + 联动10（口径已用真实数据验证）：
     样本席位 = 该股 anchor 日净买入 buy_amt-IFNULL(sell_amt,0) > NET_BUY_MIN
-    的 seats 行（买入额即该行 buy_amt，作各分量的加权权重）；
+    的 seats 行（买入额即该行 buy_amt，作各分量的加权权重）；「截至 anchor」
+    双重截断防未来数据：席位记录 trade_date<=anchor，且 r 仅计
+    realized_on<=anchor 的已实现记录（_r_map_asof，realized_on>anchor 置
+    pending——r 约 T+2 才实现，榜单日当天看只有更早的记录已落地）；
     1) 胜率分 = 40×WR，WR = Σ(席位全历史胜率×买入额)/Σ买入额；全历史战绩取
-       build_stats_multi(conn,[None],end=anchor)（end=anchor 防未来数据），
+       build_stats_multi(conn,[None],end=anchor)（上述双重截断），
        valid<SIGNAL_MIN_VALID 的席位不参与分子分母；
     2) 状态分 = 30×FR，FR = Σ(席位近20笔胜率×买入额)/Σ(状态可算席位买入额)，
        近20笔见 _seat_form_map（状态样本>=SIGNAL_MIN_FORM 才参与）；
     3) 期望分 = clamp(ER×100×10, ±20)，ER = Σ(席位全历史平均跟风 avg_r×买入额)
        /Σ买入额（与分量1同一份聚合、同一批席位）；
     4) 联动分 = min(强联动对同现数×SIGNAL_PAIR_STEP, SIGNAL_PAIR_CAP)，强联动
-       对 = /api/pairs 结果中 lift>=SIGNAL_PAIR_LIFT 且 n>=PAIR_MIN_N 的对
-       （复用 pairsCore 缓存，不重复扫库）；同现 = 对内两个 dept_code 都在该股
-       anchor 日净买入席位集合里。
+       对 = _pairs_core(end=anchor) 结果中 lift>=SIGNAL_PAIR_LIFT 且
+       n>=PAIR_MIN_N 的对（回看时配对统计同样截至 anchor，防未来数据）；
+       同现 = 对内两个 dept_code 都在该股 anchor 日净买入席位集合里。
     另输出 T 日涨幅/收盘价与 net_buy_side（样本席位净买入合计）；limit_up 为
     T 日涨停标记（阈值见 _limit_up_threshold → T+1 大概率一字买不到）；
-    realized_r 为 (anchor,code) 已实现的跟风收益（有值才带，回看历史时对照
-    信号对错）。全链路复用单例与 pairsCore 缓存，冷路径 <2s。"""
+    realized_r 为 (anchor,code) 已实现的跟风收益、realized_blocked 为其
+    一字标记（有值才带，回看历史时对照信号对错；二者取全库现值、不受
+    上述截断影响——回看的意义就是看未来结果）。全链路复用单例与 pairsCore
+    缓存，冷路径 <2s。"""
     conn = _open_conn()
     try:
         latest = conn.execute('SELECT MAX(trade_date) FROM stocks').fetchone()[0]
         if latest is None:
             raise ApiError('库中无榜单数据，请先运行 fetch.py / backfill.py', 503)
         anchor = _checked_date(anchor_raw) if anchor_raw else latest
-        r_map = _returns_cached(conn)
+        r_full = _returns_cached(conn)
+        r_map = _r_map_asof(r_full, anchor)
         b_map = _blocked_cached(conn)
         agg_all = report.build_stats_multi(conn, [None], end=anchor,
                                            r_map=r_map, blocked=b_map)[None][0]
@@ -832,8 +878,10 @@ def _signals(anchor_raw):
         form = _seat_form_map(
             conn, {dc for st in stocks.values() for dc, _b in st['seats']},
             r_map, b_map, anchor)
-        # 分量4：强联动对（复用 /api/pairs 的中间结果缓存，不重复扫库）
-        pairs_core = cached(('pairsCore',), _pairs_core)[0]
+        # 分量4：强联动对（复用 _pairs_core 中间结果缓存，end=anchor 版本，
+        # 不重复扫库且不引入 anchor 之后的联动数据）
+        pairs_core = cached(('pairsCore', anchor),
+                            lambda: _pairs_core(anchor))[0]
         strong = [frozenset((p['a_code'], p['b_code']))
                   for p in pairs_core if p['lift'] >= SIGNAL_PAIR_LIFT]
     finally:
@@ -856,7 +904,8 @@ def _signals(anchor_raw):
         s3 = (max(-20.0, min(20.0, er * 100.0 * 10.0))
               if er is not None else 0.0)
         s4 = min(pairs_n * SIGNAL_PAIR_STEP, SIGNAL_PAIR_CAP)
-        rr = r_map.get((anchor, st['code']))
+        rr_pair = r_full.get((anchor, st['code']))
+        rr = rr_pair[0] if rr_pair is not None else None
         chg = st['change_rate']
         rows.append({
             'code': st['code'], 'name': st['name'],
@@ -869,7 +918,8 @@ def _signals(anchor_raw):
             'net_buy_side': round(st['net_buy_side'], 2),
             'limit_up': (chg is not None
                          and chg >= _limit_up_threshold(st['code'], st['name'])),
-            'realized_r': round(rr * 100.0, 4) if rr is not None else None})
+            'realized_r': round(rr * 100.0, 4) if rr is not None else None,
+            'realized_blocked': (anchor, st['code']) in b_map})
     rows.sort(key=lambda s: (-s['score'], -s['net_buy_side']))
     return {'anchor': anchor, 'stocks': rows}
 

@@ -74,6 +74,10 @@ def get_d1_map(conn):
 #   注：任务原文与 eps 分子 1.2 按字面是元，会使 cp<12.4元 的股全部 blocked
 #   （主板 ~49%），与其自身验收例（+5% 主板股 blocked=0）矛盾，故按
 #   「1 分钱舍入」语义取 1.2 分钱 = 0.012 元；若需字面口径改回 1.2 即可。
+# realized_on（r 的实现日）= d2（T 后第 2 根K的日期，即 T+2 收盘卖出落地
+#   的交易日）：回看统计（截至某 anchor 日）中 r 仅在 realized_on <= anchor
+#   时才可用，否则属未来数据；r 为 NULL（不足 2 根K / 超 15 日缺口）时
+#   realized_on 亦置 NULL，与 r 的可用性严格同步。
 # r 防数据缺口：内层 d1 = T 后第 1 根K的日期；d1 距 T 超过 15 个日历日则 r
 # 置 NULL（同 pending 不计入胜率）。短停牌（两周内）复牌那根K仍是"能买到
 # 的第一个开盘"，照常计算；超过 15 天则无法区分「长期停牌」与「K线源截断
@@ -93,7 +97,10 @@ SELECT k.trade_date, k.code,
                 WHEN k.name LIKE '%ST%' THEN 0.05
                 ELSE 0.10 END
            - 0.003 - 0.012 / k.cp)
-    THEN 1 ELSE 0 END AS blocked
+    THEN 1 ELSE 0 END AS blocked,
+  CASE WHEN k.o1 IS NULL OR k.c2 IS NULL
+       OR julianday(k.d1) - julianday(k.trade_date) > 15
+       THEN NULL ELSE k.d2 END AS realized_on
 FROM (
   SELECT s.trade_date, s.code, MAX(s.name) AS name, MAX(s.close_price) AS cp,
     (SELECT MIN(trade_date) FROM prices
@@ -102,6 +109,10 @@ FROM (
        WHERE p1.code = s.code AND p1.trade_date = (
          SELECT MIN(trade_date) FROM prices
          WHERE code = s.code AND trade_date > s.trade_date)) AS o1,
+    (SELECT MIN(trade_date) FROM prices
+       WHERE code = s.code AND trade_date > (
+         SELECT MIN(trade_date) FROM prices
+         WHERE code = s.code AND trade_date > s.trade_date)) AS d2,
     (SELECT p2.close FROM prices p2
        WHERE p2.code = s.code AND p2.trade_date = (
          SELECT MIN(trade_date) FROM prices
@@ -115,12 +126,13 @@ FROM (
 
 
 def _ensure_returns_schema(conn):
-    """旧库迁移：returns 表缺 blocked 列（旧版建表）时 DROP 后按新 DDL 重建。
+    """旧库迁移：returns 表缺 blocked / realized_on 列（旧版建表）时 DROP 后按新 DDL 重建。
 
     returns 为缓存物化表，删了会全量重建，数据无损；在 rebuild_returns /
-    get_returns / get_blocked 入口检测，首次调用自动完成迁移。"""
+    get_returns / get_returns_with_realized / get_blocked 入口检测，首次调用
+    自动完成迁移。"""
     cols = [row[1] for row in conn.execute('PRAGMA table_info(returns)')]
-    if 'blocked' in cols:
+    if 'blocked' in cols and 'realized_on' in cols:
         return
     with conn:
         conn.execute('DROP TABLE IF EXISTS returns')
@@ -129,10 +141,12 @@ def _ensure_returns_schema(conn):
 
 
 def rebuild_returns(conn, only_dates=None):
-    """重建物化表 returns（跟风收益 r + 一字标记 blocked），事务内先删后插，幂等可重跑。
+    """重建物化表 returns（跟风收益 r + 一字标记 blocked + 实现日 realized_on），
+    事务内先删后插，幂等可重跑。
 
     only_dates=None 全量重建；为日期列表时只重建这些 trade_date（增量，供
-    fetch.py 日K线回填后刷新近期榜单日）。计算纯 SQL 走 prices PK 索引，
+    fetch.py 日K线回填后刷新近期榜单日）。INSERT OR REPLACE 按主键整行覆盖，
+    新增 realized_on 列对增量/全量路径同样生效。计算纯 SQL 走 prices PK 索引，
     全量约 0.5s。r 为 NULL（不足 2 根K）也落库，与「尚未计算」区分。"""
     _ensure_returns_schema(conn)
     with conn:
@@ -176,6 +190,28 @@ def get_returns(conn, allow_rebuild=True):
     returns = {}
     for td, code, r in conn.execute('SELECT trade_date, code, r FROM returns'):
         returns[(td, code)] = r
+    return returns
+
+
+def get_returns_with_realized(conn, allow_rebuild=True):
+    """(trade_date, code) -> (r, realized_on)。
+
+    realized_on = 该笔 r 的实现日（T 后第 2 根日K的日期，即 T+1 开盘买入、
+    T+2 收盘卖出落地的交易日）；r 为 NULL（不足 2 根K / 超 15 日缺口）时
+    realized_on 亦为 NULL。回看统计（截至某 anchor 日）用它比较：
+    realized_on <= anchor 的 r 才是当时已知结果，> anchor 的属未来数据
+    （webapp.py 的 _r_map_asof 视图做此过滤）。allow_rebuild 语义同
+    get_returns（webapp 只读连接传 False，表空/缺表时返回空映射）。"""
+    if allow_rebuild:
+        _ensure_returns_schema(conn)
+        if conn.execute('SELECT COUNT(*) FROM returns').fetchone()[0] == 0:
+            rebuild_returns(conn)
+    elif not _returns_ready(conn):
+        return {}
+    returns = {}
+    for td, code, r, realized_on in conn.execute(
+            'SELECT trade_date, code, r, realized_on FROM returns'):
+        returns[(td, code)] = (r, realized_on)
     return returns
 
 
