@@ -48,7 +48,7 @@ python3 trend.py --top 8 --min-count 10 --window 30 --freq month  # 头部席位
 
 - **stocks 表**：每日榜单股票，一股一上榜原因一行（主键 trade_date + code + change_type）。金额单位为元；`d1/d2/d5/d10` 为旧口径字段（上榜后 T+1/T+2/T+5/T+10 收盘涨跌幅 %，NULL 表示尚未到该日或停牌），保留供对照，胜率计算已不使用。
 - **seats 表**：席位（营业部）明细，主键 trade_date + code + dept_code。买入、卖出两张报表分别抓取后在内存合并：同一席位同一股因多个上榜原因重复出现时金额取 **MAX**（非求和），`net = buy - sell` 重算。`sell_amt` 照常抓取入库（信息保留），但胜率统计与展示仅使用买入侧。
-- **prices 表**：个股日K线（腾讯 ifzq / 东方财富 push2his 双源故障转移，均前复权；搜狐/新浪为不复权源已不默认启用），主键 code + trade_date，仅存日期/开/收。由 `prices.py` 或 fetch.py 的日K钩子维护；跟风收益全部基于该表计算。
+- **prices 表**：个股日K线（通达信 pytdx TCP 直连为首选源，长连接复用+主机自动轮换；腾讯 ifzq / 东方财富 push2his / 搜狐 hisHq 为故障转移备源；注意 TDX 与搜狐不复权，腾讯/东财前复权），主键 code + trade_date，仅存日期/开/收。由 `prices.py` 或 fetch.py 的日K钩子维护；跟风收益全部基于该表计算。北交所等 TDX 无数据的码由搜狐兑底
 - 每次抓取某日 = 事务内先 DELETE 当日再 INSERT，**幂等**，可放心重跑；prices 表写入为 INSERT OR REPLACE，同样幂等。
 
 ## 胜率定义（跟风收益口径）
@@ -88,4 +88,4 @@ python3 webapp.py        # http://127.0.0.1:8787/
 ./sync.sh pull    # 其他机器：拉代码 + 下载数据库并解压
 ```
 
-新机器首次使用：`git clone https://github.com/LCorleone/stock_tiger.git && cd stock_tiger && ./sync.sh pull`（需已登录 gh：`gh auth login`）。依赖：python3 + requests + sqlite3。
+新机器首次使用：`git clone https://github.com/LCorleone/stock_tiger.git && cd stock_tiger && ./sync.sh pull`（需已登录 gh：`gh auth login`）。依赖：python3 + requests + sqlite3 + pytdx（K线首选源，`pip install pytdx`；未安装则自动跳过该源走 HTTP 备源）。
